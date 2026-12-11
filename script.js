@@ -22,8 +22,62 @@ const gameState = {
   checkpointsReached: 0,
   pressure: 24,
   gateStatusMessage: null,
-  gateStatusTimer: 0
+  gateStatusTimer: 0,
+  missionObjective: null,
+  missionProgress: null,
+  missionFeedback: null,
+  missionFeedbackTimer: 0,
+  campaignCompleted: false
 };
+
+// Per-level objectives config (expandable)
+const LEVEL_OBJECTIVES = [
+  {
+    name: "TURBINE CHAMBER",
+    objectives: [
+      { id: "checkpoint", label: "Reach the first checkpoint", required: 1 },
+      { id: "prisms", label: "Align all prism stalks", required: 3 },
+      { id: "power", label: "Restore electrical power", required: true },
+      { id: "gate", label: "Open the main sluice gate", required: "GATE-02" }
+    ]
+  },
+  {
+    name: "COOLANT RELAY",
+    objectives: [
+      { id: "checkpoint", label: "Reach the second checkpoint", required: 2 },
+      { id: "prisms", label: "Align all prism stalks", required: 3 },
+      { id: "power", label: "Restore electrical power", required: true },
+      { id: "gate", label: "Open the main sluice gate", required: "GATE-02" }
+    ]
+  },
+  {
+    name: "INDUCTION CORE",
+    objectives: [
+      { id: "checkpoint", label: "Reach the third checkpoint", required: 3 },
+      { id: "prisms", label: "Align all prism stalks", required: 3 },
+      { id: "power", label: "Restore electrical power", required: true },
+      { id: "gate", label: "Open the main sluice gate", required: "GATE-02" }
+    ]
+  },
+  {
+    name: "PRESSURE VAULT",
+    objectives: [
+      { id: "checkpoint", label: "Reach all checkpoints", required: 3 },
+      { id: "prisms", label: "Align all prism stalks", required: 3 },
+      { id: "power", label: "Restore electrical power", required: true },
+      { id: "gate", label: "Open the main sluice gate", required: "GATE-02" }
+    ]
+  },
+  {
+    name: "COMMAND TURBINE",
+    objectives: [
+      { id: "checkpoint", label: "Reach all checkpoints", required: 3 },
+      { id: "prisms", label: "Align all prism stalks", required: 3 },
+      { id: "power", label: "Restore electrical power", required: true },
+      { id: "gate", label: "Open the main sluice gate", required: "GATE-02" }
+    ]
+  }
+];
 // 2A. PHASE 13: HYDRAULIC GATES
 // Each gate blocks/unblocks a corridor, requires safe pressure, and animates open/close
 const HYDRAULIC_GATES = [
