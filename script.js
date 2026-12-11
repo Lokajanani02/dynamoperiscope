@@ -146,10 +146,24 @@ const puzzleState = {
   beamImpact: null
 };
 
+// Backspin torque & periodic turbine surge system (Phase 8)
+const torqueSystem = {
+  baseTorque: 50,
+  peakTorque: 95,
+  currentTorque: gameState.torque,
+  phase: "normal",       // "normal" | "warning" | "surge" | "recovering"
+  phaseTimer: 6.5,       // countdown in seconds for current phase
+  normalDuration: 7.5,
+  warningDuration: 2.4,
+  surgeDuration: 3.6,
+  pulsePhase: 0,
+  spinMultiplier: 1      // 1 = forward, negative = backspin during surge
+};
+
 // 3. FACILITY ENVIRONMENT DATA (Single-Screen 900x550 Layout)
 const TURBINES = [
-  { x: 205, y: 195, radius: 56, speed: 0.95, direction: 1, label: "TURBINE A-01" },
-  { x: 695, y: 345, radius: 56, speed: 1.15, direction: -1, label: "TURBINE B-02" }
+  { x: 205, y: 195, radius: 56, speed: 0.95, direction: 1, spinAngle: 0, label: "TURBINE A-01" },
+  { x: 695, y: 345, radius: 56, speed: 1.15, direction: -1, spinAngle: 0, label: "TURBINE B-02" }
 ];
 
 const PRESSURE_CHAMBERS = [
@@ -387,7 +401,13 @@ function resetPlayerStatus() {
   player.damageCooldown = 0;
   player.hitFlashTimer = 0;
   gameState.playerHealth = 100;
+  gameState.torque = torqueSystem.baseTorque;
   gameState.gameStatus = "ready";
+  torqueSystem.currentTorque = torqueSystem.baseTorque;
+  torqueSystem.phase = "normal";
+  torqueSystem.phaseTimer = 6.5;
+  torqueSystem.spinMultiplier = 1;
+  torqueSystem.pulsePhase = 0;
   clearKeys();
 
   if (wasLevelComplete) {
@@ -562,19 +582,32 @@ function update(deltaTime) {
     player.hitFlashTimer = Math.max(0, player.hitFlashTimer - deltaTime);
   }
 
-  // Update floating water particles
+  // Update floating water particles (accelerated slightly during torque surges)
+  const surgeIntensity = Math.max(
+    0,
+    (torqueSystem.currentTorque - torqueSystem.baseTorque) /
+      (torqueSystem.peakTorque - torqueSystem.baseTorque)
+  );
+  const particleSpeedFactor = 1 + surgeIntensity * 1.4;
+
   for (const particle of waterParticles) {
-    particle.y -= particle.speedY * deltaTime;
+    particle.y -= particle.speedY * particleSpeedFactor * deltaTime;
     if (particle.y < PLAY_BOUNDS.top - 8) {
       particle.y = PLAY_BOUNDS.bottom + 8;
     }
   }
 
-  // Update ONLY the player's position from the centralized keys object
+  // Update backspin torque & periodic turbine surges
+  updateTorqueSystem(deltaTime);
+
+  // Update ONLY the player's position from the centralized keys object + mild surge current
   let moveX = 0;
   let moveY = 0;
 
-  if (gameState.gameStatus !== "gameOver" && gameState.gameStatus !== "levelComplete") {
+  const canControlPlayer =
+    gameState.gameStatus !== "gameOver" && gameState.gameStatus !== "levelComplete";
+
+  if (canControlPlayer) {
     if (keys.ArrowLeft || keys.a) moveX -= 1;
     if (keys.ArrowRight || keys.d) moveX += 1;
     if (keys.ArrowUp || keys.w) moveY -= 1;
@@ -593,13 +626,32 @@ function update(deltaTime) {
     }
 
     player.strideTime += deltaTime * 10;
+  }
 
+  // Smooth hydrodynamic backspin drift during high torque (player always keeps full control)
+  const currentSurge = Math.max(
+    0,
+    (torqueSystem.currentTorque - torqueSystem.baseTorque) /
+      (torqueSystem.peakTorque - torqueSystem.baseTorque)
+  );
+  const effectiveSpeed = player.speed * (1 - 0.14 * currentSurge);
+  let driftX = 0;
+  let driftY = 0;
+
+  if (canControlPlayer && currentSurge > 0.05) {
+    driftX = Math.cos(ambientTime * 1.7) * 34 * currentSurge;
+    driftY = Math.sin(ambientTime * 2.1) * 24 * currentSurge;
+  }
+
+  if (player.isMoving || driftX !== 0 || driftY !== 0) {
     const r = player.radius;
+    const totalStepX = (moveX * effectiveSpeed + driftX) * deltaTime;
+    const totalStepY = (moveY * effectiveSpeed + driftY) * deltaTime;
 
     // Axis-separated movement keeps the player inside the canvas and slides smoothly along walls
     const nextX = Math.max(
       PLAY_BOUNDS.left + r,
-      Math.min(PLAY_BOUNDS.right - r, player.x + moveX * player.speed * deltaTime)
+      Math.min(PLAY_BOUNDS.right - r, player.x + totalStepX)
     );
     if (!isCollidingWithWalls(nextX, player.y, r)) {
       player.x = nextX;
@@ -607,7 +659,7 @@ function update(deltaTime) {
 
     const nextY = Math.max(
       PLAY_BOUNDS.top + r,
-      Math.min(PLAY_BOUNDS.bottom - r, player.y + moveY * player.speed * deltaTime)
+      Math.min(PLAY_BOUNDS.bottom - r, player.y + totalStepY)
     );
     if (!isCollidingWithWalls(player.x, nextY, r)) {
       player.y = nextY;
@@ -626,6 +678,62 @@ function update(deltaTime) {
 
   // Future level-specific update hooks branch here using:
   // gameState.gameStatus and gameState.currentLevel (1..TOTAL_LEVELS)
+}
+
+function updateTorqueSystem(deltaTime) {
+  torqueSystem.phaseTimer -= deltaTime;
+
+  if (torqueSystem.phase === "normal") {
+    // Gently stabilize at base torque
+    torqueSystem.currentTorque +=
+      (torqueSystem.baseTorque - torqueSystem.currentTorque) * Math.min(1, deltaTime * 3);
+    torqueSystem.spinMultiplier += (1 - torqueSystem.spinMultiplier) * Math.min(1, deltaTime * 3);
+
+    if (torqueSystem.phaseTimer <= 0) {
+      torqueSystem.phase = "warning";
+      torqueSystem.phaseTimer = torqueSystem.warningDuration;
+    }
+  } else if (torqueSystem.phase === "warning") {
+    // Slight pre-surge pressure rise and turbine slowdown before backspin
+    const preTarget = torqueSystem.baseTorque + 10;
+    torqueSystem.currentTorque +=
+      (preTarget - torqueSystem.currentTorque) * Math.min(1, deltaTime * 2.5);
+    torqueSystem.spinMultiplier += (0.25 - torqueSystem.spinMultiplier) * Math.min(1, deltaTime * 3);
+
+    if (torqueSystem.phaseTimer <= 0) {
+      torqueSystem.phase = "surge";
+      torqueSystem.phaseTimer = torqueSystem.surgeDuration;
+      torqueSystem.pulsePhase = 0;
+    }
+  } else if (torqueSystem.phase === "surge") {
+    // Climb toward peak backspin torque and spin turbines in reverse
+    torqueSystem.currentTorque +=
+      (torqueSystem.peakTorque - torqueSystem.currentTorque) * Math.min(1, deltaTime * 2.8);
+    torqueSystem.spinMultiplier += (-2.4 - torqueSystem.spinMultiplier) * Math.min(1, deltaTime * 4);
+    torqueSystem.pulsePhase = (torqueSystem.pulsePhase + deltaTime * 1.4) % 1;
+
+    if (torqueSystem.phaseTimer <= 0) {
+      torqueSystem.phase = "recovering";
+    }
+  } else if (torqueSystem.phase === "recovering") {
+    // Gradually return torque toward normal level after surge
+    torqueSystem.currentTorque +=
+      (torqueSystem.baseTorque - torqueSystem.currentTorque) * Math.min(1, deltaTime * 1.35);
+    torqueSystem.spinMultiplier += (1 - torqueSystem.spinMultiplier) * Math.min(1, deltaTime * 2.2);
+
+    if (Math.abs(torqueSystem.currentTorque - torqueSystem.baseTorque) < 0.6) {
+      torqueSystem.currentTorque = torqueSystem.baseTorque;
+      torqueSystem.phase = "normal";
+      torqueSystem.phaseTimer = torqueSystem.normalDuration;
+    }
+  }
+
+  // Advance each turbine's rotation continuously using deltaTime
+  for (const turbine of TURBINES) {
+    turbine.spinAngle += turbine.speed * turbine.direction * torqueSystem.spinMultiplier * deltaTime;
+  }
+
+  gameState.torque = Math.round(torqueSystem.currentTorque);
 }
 
 function updatePuzzleSystem(deltaTime) {
@@ -976,21 +1084,52 @@ function drawMetalPlatform(platform) {
 }
 
 function drawHydroTurbine(turbine) {
-  const { x, y, radius, speed, direction, label } = turbine;
-  const angle = ambientTime * speed * direction;
+  const { x, y, radius, spinAngle, label } = turbine;
+  const surgeIntensity = Math.max(
+    0,
+    (torqueSystem.currentTorque - torqueSystem.baseTorque) /
+      (torqueSystem.peakTorque - torqueSystem.baseTorque)
+  );
+  const rumble =
+    torqueSystem.phase === "warning"
+      ? 0.9
+      : surgeIntensity * 2.4;
+  const vibX = rumble > 0.05 ? Math.sin(ambientTime * 48 + x) * rumble : 0;
+  const vibY = rumble > 0.05 ? Math.cos(ambientTime * 54 + y) * rumble : 0;
 
   ctx.save();
-  ctx.translate(x, y);
+  ctx.translate(x + vibX, y + vibY);
 
-  // Glowing cyan water discharge halo around turbine housing
-  const waterGlow = ctx.createRadialGradient(0, 0, radius * 0.4, 0, 0, radius + 30);
-  waterGlow.addColorStop(0, "rgba(0, 229, 255, 0.28)");
+  // Glowing cyan/amber water discharge halo (intensifies during backspin surge)
+  const waterGlow = ctx.createRadialGradient(0, 0, radius * 0.4, 0, 0, radius + 30 + surgeIntensity * 16);
+  waterGlow.addColorStop(
+    0,
+    surgeIntensity > 0.35
+      ? `rgba(255, 165, 65, ${0.28 + surgeIntensity * 0.18})`
+      : "rgba(0, 229, 255, 0.28)"
+  );
   waterGlow.addColorStop(0.7, "rgba(0, 175, 220, 0.12)");
   waterGlow.addColorStop(1, "rgba(0, 229, 255, 0)");
   ctx.fillStyle = waterGlow;
   ctx.beginPath();
-  ctx.arc(0, 0, radius + 30, 0, Math.PI * 2);
+  ctx.arc(0, 0, radius + 30 + surgeIntensity * 16, 0, Math.PI * 2);
   ctx.fill();
+
+  // Pre-surge / surge warning ring around turbine
+  if (torqueSystem.phase === "warning" || surgeIntensity > 0.2) {
+    const ringAlpha =
+      torqueSystem.phase === "warning"
+        ? 0.35 + 0.35 * Math.sin(ambientTime * 10)
+        : 0.45 * surgeIntensity;
+    ctx.strokeStyle =
+      torqueSystem.phase === "surge"
+        ? `rgba(255, 95, 70, ${ringAlpha})`
+        : `rgba(255, 184, 51, ${ringAlpha})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 8, 0, Math.PI * 2);
+    ctx.stroke();
+  }
 
   // Armored outer metallic casing
   const casingGrad = ctx.createLinearGradient(-radius, -radius, radius, radius);
@@ -1014,7 +1153,7 @@ function drawHydroTurbine(turbine) {
 
   // Rotating hydroelectric blades
   ctx.save();
-  ctx.rotate(angle);
+  ctx.rotate(spinAngle);
   const bladeCount = 6;
   for (let i = 0; i < bladeCount; i++) {
     ctx.rotate((Math.PI * 2) / bladeCount);
@@ -1677,6 +1816,123 @@ function drawEnergyBeam() {
   ctx.restore();
 }
 
+function drawTorqueEnvironmentalPulse() {
+  const surgeIntensity = Math.max(
+    0,
+    (torqueSystem.currentTorque - torqueSystem.baseTorque) /
+      (torqueSystem.peakTorque - torqueSystem.baseTorque)
+  );
+  if (surgeIntensity <= 0.04 && torqueSystem.phase !== "warning") {
+    return;
+  }
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, 42, CANVAS_WIDTH, CANVAS_HEIGHT - 84);
+  ctx.clip();
+
+  // Brief chamber-wide cyan/amber energy tint during surge
+  if (surgeIntensity > 0.04) {
+    const flashAlpha = 0.05 * surgeIntensity * (0.65 + 0.35 * Math.sin(ambientTime * 8));
+    ctx.fillStyle = `rgba(255, 145, 55, ${flashAlpha})`;
+    ctx.fillRect(0, 42, CANVAS_WIDTH, CANVAS_HEIGHT - 84);
+
+    // Expanding hydrodynamic wave rings from both turbines
+    const pulseRadius = 60 + torqueSystem.pulsePhase * 180;
+    const ringAlpha = (1 - torqueSystem.pulsePhase) * 0.28 * surgeIntensity;
+    ctx.strokeStyle = `rgba(0, 235, 255, ${ringAlpha})`;
+    ctx.lineWidth = 2;
+    for (const turbine of TURBINES) {
+      ctx.beginPath();
+      ctx.arc(turbine.x, turbine.y, pulseRadius, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  ctx.restore();
+}
+
+function drawStatusBanner(text, y, bgColor, borderColor, textColor) {
+  const boxW = 360;
+  const boxH = 26;
+  const boxX = (CANVAS_WIDTH - boxW) / 2;
+
+  ctx.save();
+  ctx.fillStyle = bgColor;
+  drawRoundedRectPath(boxX, y, boxW, boxH, 4);
+  ctx.fill();
+
+  ctx.strokeStyle = borderColor;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.font = 'bold 12px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = textColor;
+  ctx.fillText(text, CANVAS_WIDTH / 2, y + boxH / 2);
+  ctx.restore();
+}
+
+function drawAlertBanners() {
+  let nextY = 50;
+
+  // 1. Sentry / Game Over warning banner
+  if (sentryAlertActive || gameState.gameStatus === "gameOver") {
+    const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 8);
+    drawStatusBanner(
+      gameState.gameStatus === "gameOver"
+        ? "HULL CRITICAL — GAME OVER (PRESS R TO RESET)"
+        : "WARNING: SENTRY DETECTION ZONE BREACHED!",
+      nextY,
+      gameState.gameStatus === "gameOver"
+        ? "rgba(65, 8, 18, 0.92)"
+        : `rgba(55, 10, 18, ${0.78 + pulse * 0.16})`,
+      gameState.gameStatus === "gameOver"
+        ? "#ff4d5a"
+        : `rgba(255, 80, 95, ${0.65 + pulse * 0.35})`,
+      "#ffdce0"
+    );
+    nextY += 32;
+  }
+
+  // 2. Torque pre-surge / active backspin surge warning banner
+  if (torqueSystem.phase === "warning") {
+    const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 10);
+    drawStatusBanner(
+      "CAUTION: TURBINE SURGE IMMINENT!",
+      nextY,
+      `rgba(48, 32, 6, ${0.8 + pulse * 0.14})`,
+      `rgba(255, 184, 51, ${0.65 + pulse * 0.35})`,
+      "#ffefc2"
+    );
+    nextY += 32;
+  } else if (torqueSystem.phase === "surge") {
+    const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 12);
+    drawStatusBanner(
+      `TORQUE WARNING: BACKSPIN SURGE (${gameState.torque}%)`,
+      nextY,
+      `rgba(58, 22, 8, ${0.82 + pulse * 0.14})`,
+      `rgba(255, 120, 55, ${0.7 + pulse * 0.3})`,
+      "#ffe2d1"
+    );
+    nextY += 32;
+  }
+
+  // 3. Puzzle solved banner
+  if (puzzleState.solved) {
+    drawStatusBanner(
+      gameState.gameStatus === "levelComplete"
+        ? "PUZZLE SOLVED — SECTOR CLEARED! (R: REPLAY)"
+        : "PUZZLE SOLVED — EXIT ACTIVATED!",
+      nextY,
+      "rgba(6, 46, 48, 0.9)",
+      "#00ffc3",
+      "#c8fff2"
+    );
+  }
+}
+
 function drawPuzzleUI() {
   ctx.save();
 
@@ -1698,33 +1954,6 @@ function drawPuzzleUI() {
     34,
     67
   );
-
-  // Clear PUZZLE SOLVED indicator banner (avoids overlapping sentry warning banner)
-  if (puzzleState.solved) {
-    const bannerW = 300;
-    const bannerH = 26;
-    const bannerX = (CANVAS_WIDTH - bannerW) / 2;
-    const bannerY = sentryAlertActive || gameState.gameStatus === "gameOver" ? 82 : 50;
-
-    ctx.fillStyle = "rgba(6, 46, 48, 0.9)";
-    drawRoundedRectPath(bannerX, bannerY, bannerW, bannerH, 4);
-    ctx.fill();
-
-    ctx.strokeStyle = "#00ffc3";
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-
-    ctx.font = 'bold 12px Consolas, "Courier New", monospace';
-    ctx.textAlign = "center";
-    ctx.fillStyle = "#c8fff2";
-    ctx.fillText(
-      gameState.gameStatus === "levelComplete"
-        ? "PUZZLE SOLVED — SECTOR CLEARED! (R: REPLAY)"
-        : "PUZZLE SOLVED — EXIT ACTIVATED!",
-      CANVAS_WIDTH / 2,
-      bannerY + bannerH / 2
-    );
-  }
 
   ctx.restore();
 }
@@ -1808,44 +2037,6 @@ function drawSentry(sentry) {
   ctx.fillText(id, 0, radius + 12);
   ctx.textAlign = "left";
 
-  ctx.restore();
-}
-
-function drawSentryWarningBanner() {
-  if (!sentryAlertActive && gameState.gameStatus !== "gameOver") {
-    return;
-  }
-
-  const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 8);
-  const boxW = 360;
-  const boxH = 26;
-  const boxX = (CANVAS_WIDTH - boxW) / 2;
-  const boxY = 50;
-
-  ctx.save();
-  ctx.fillStyle = gameState.gameStatus === "gameOver"
-    ? "rgba(65, 8, 18, 0.92)"
-    : `rgba(55, 10, 18, ${0.78 + pulse * 0.16})`;
-  drawRoundedRectPath(boxX, boxY, boxW, boxH, 4);
-  ctx.fill();
-
-  ctx.strokeStyle = gameState.gameStatus === "gameOver"
-    ? "#ff4d5a"
-    : `rgba(255, 80, 95, ${0.65 + pulse * 0.35})`;
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
-
-  ctx.font = 'bold 12px Consolas, "Courier New", monospace';
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = "#ffdce0";
-  ctx.fillText(
-    gameState.gameStatus === "gameOver"
-      ? "HULL CRITICAL — GAME OVER (PRESS R TO RESET)"
-      : "WARNING: SENTRY DETECTION ZONE BREACHED!",
-    CANVAS_WIDTH / 2,
-    boxY + boxH / 2
-  );
   ctx.restore();
 }
 
@@ -2088,7 +2279,16 @@ function drawHUD() {
   const spacing = CANVAS_WIDTH / metrics.length;
   metrics.forEach((label, index) => {
     const textX = spacing * index + 18;
-    if (index === 4) {
+    if (index === 3) {
+      // Color-code TORQUE indicator based on surge level
+      if (gameState.torque >= 80) {
+        ctx.fillStyle = "#ff7847";
+      } else if (gameState.torque >= 60) {
+        ctx.fillStyle = "#ffb833";
+      } else {
+        ctx.fillStyle = "#b8ecff";
+      }
+    } else if (index === 4) {
       // Color-code VISIBILITY indicator based on spotlight exposure
       if (gameState.visibility >= 75) {
         ctx.fillStyle = "#ffb833";
@@ -2174,6 +2374,8 @@ function draw() {
     drawWarningLight(light);
   }
 
+  // Subtle environmental hydrodynamic pulse during backspin torque surges
+  drawTorqueEnvironmentalPulse();
   drawWaterParticles();
   drawDepthVignette();
   drawSpotlightSystem();
@@ -2186,8 +2388,8 @@ function draw() {
     drawSentry(sentry);
   }
   drawPlayer();
-  drawSentryWarningBanner();
   drawPuzzleUI();
+  drawAlertBanners();
   drawHUD();
 }
 
