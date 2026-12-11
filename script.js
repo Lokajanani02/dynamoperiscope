@@ -118,7 +118,7 @@ const ENERGY_EMITTER = {
 
 const PRISMS = [
   { id: "P1", x: 280, y: 275, radius: 14, orientation: 1 }, // Align to 0 (Right)
-  { id: "P2", x: 590, y: 275, radius: 14, orientation: 0 }, // Align to 1 (Down)
+  { id: "P2", x: 590, y:
   { id: "P3", x: 590, y: 464, radius: 14, orientation: 2 }  // Align to 0 (Right)
 ];
 
