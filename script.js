@@ -1818,7 +1818,6 @@ function drawEnergyReceiver() {
   if (active) {
     halo.addColorStop(0, `rgba(0, 255, 195, ${0.55 + pulse * 0.25})`);
     halo.addColorStop(0.6, "rgba(0, 255, 195, 0)");
- 
   } else {
     halo.addColorStop(0, "rgba(255, 92, 108, 0.35)");
     halo.addColorStop(0.6, "rgba(255, 255, 255, 0.1)");
