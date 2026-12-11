@@ -98,6 +98,54 @@ const SENTRIES = [
 
 let sentryAlertActive = false;
 
+// Prism rotation & energy beam puzzle system (Phase 7)
+// Directions: 0 = Right (+x), 1 = Down (+y), 2 = Left (-x), 3 = Up (-y)
+const DIR_VECTORS = [
+  { x: 1, y: 0 },
+  { x: 0, y: 1 },
+  { x: -1, y: 0 },
+  { x: 0, y: -1 }
+];
+
+const PRISM_INTERACT_RADIUS = 54;
+
+const ENERGY_EMITTER = {
+  x: 280,
+  y: 84,
+  dir: 1, // Fires downward toward P1
+  radius: 14
+};
+
+const PRISMS = [
+  { id: "P1", x: 280, y: 275, radius: 14, orientation: 1 }, // Align to 0 (Right)
+  { id: "P2", x: 590, y: 275, radius: 14, orientation: 0 }, // Align to 1 (Down)
+  { id: "P3", x: 590, y: 464, radius: 14, orientation: 2 }  // Align to 0 (Right)
+];
+
+const ENERGY_RECEIVER = {
+  x: 735,
+  y: 464,
+  radius: 17,
+  active: false,
+  glowLevel: 0
+};
+
+const EXIT_GATE = {
+  x: 846,
+  y: 456,
+  radius: 22,
+  active: false,
+  pulse: 0
+};
+
+const puzzleState = {
+  solved: false,
+  scoreAwarded: false,
+  nearbyPrism: null,
+  beamSegments: [],
+  beamImpact: null
+};
+
 // 3. FACILITY ENVIRONMENT DATA (Single-Screen 900x550 Layout)
 const TURBINES = [
   { x: 205, y: 195, radius: 56, speed: 0.95, direction: 1, label: "TURBINE A-01" },
@@ -209,7 +257,7 @@ const waterParticles = Array.from({ length: 42 }, (_, index) => ({
 let ambientTime = 0;
 
 // 4. KEYBOARD INPUT HANDLING (Arrow Keys + WASD)
-// Centralized keys object tracking pressed state for all movement keys
+// Centralized keys object tracking pressed state for all movement & interaction keys
 const keys = {
   ArrowUp: false,
   ArrowDown: false,
@@ -218,7 +266,8 @@ const keys = {
   w: false,
   a: false,
   s: false,
-  d: false
+  d: false,
+  eHeld: false
 };
 
 const CODE_TO_KEY = {
@@ -249,8 +298,20 @@ function resolveMovementKey(event) {
 window.addEventListener(
   "keydown",
   (event) => {
-    if ((event.key === "r" || event.key === "R" || event.code === "KeyR") && gameState.gameStatus === "gameOver") {
+    if (
+      (event.key === "r" || event.key === "R" || event.code === "KeyR") &&
+      (gameState.gameStatus === "gameOver" || gameState.gameStatus === "levelComplete")
+    ) {
       resetPlayerStatus();
+      return;
+    }
+
+    // Rotate nearest prism by 90 degrees on single E press (no auto-repeat while held)
+    if (event.key === "e" || event.key === "E" || event.code === "KeyE") {
+      if (!event.repeat && !keys.eHeld && gameState.gameStatus !== "gameOver") {
+        keys.eHeld = true;
+        tryRotateNearbyPrism();
+      }
       return;
     }
 
@@ -267,6 +328,10 @@ window.addEventListener(
 );
 
 window.addEventListener("keyup", (event) => {
+  if (event.key === "e" || event.key === "E" || event.code === "KeyE") {
+    keys.eHeld = false;
+  }
+
   const keyName = resolveMovementKey(event);
   if (keyName) {
     keys[keyName] = false;
@@ -313,6 +378,8 @@ function isCollidingWithWalls(cx, cy, radius) {
 }
 
 function resetPlayerStatus() {
+  const wasLevelComplete = gameState.gameStatus === "levelComplete";
+
   player.x = START_PAD.x;
   player.y = START_PAD.y;
   player.facing = 1;
@@ -322,7 +389,167 @@ function resetPlayerStatus() {
   gameState.playerHealth = 100;
   gameState.gameStatus = "ready";
   clearKeys();
+
+  if (wasLevelComplete) {
+    PRISMS[0].orientation = 1;
+    PRISMS[1].orientation = 0;
+    PRISMS[2].orientation = 2;
+    ENERGY_RECEIVER.glowLevel = 0;
+    puzzleState.scoreAwarded = false;
+    gameState.score = 0;
+    updateEnergyBeam();
+  }
 }
+
+function findNearbyPrism() {
+  let closest = null;
+  let bestDist = PRISM_INTERACT_RADIUS;
+
+  for (const prism of PRISMS) {
+    const dist = Math.hypot(player.x - prism.x, player.y - prism.y);
+    if (dist <= bestDist) {
+      bestDist = dist;
+      closest = prism;
+    }
+  }
+  return closest;
+}
+
+function tryRotateNearbyPrism() {
+  const prism = findNearbyPrism();
+  if (!prism) return;
+
+  // Rotate prism clockwise by 90 degrees
+  prism.orientation = (prism.orientation + 1) % 4;
+  updateEnergyBeam();
+}
+
+function rayIntersectsRectDist(ox, oy, dx, dy, rx, ry, rw, rh) {
+  // Orthogonal ray intersection distance (> 1px ahead) against a rectangle
+  if (dx !== 0) {
+    if (oy < ry || oy > ry + rh) return null;
+    if (dx > 0 && rx > ox + 1) return rx - ox;
+    if (dx < 0 && rx + rw < ox - 1) return ox - (rx + rw);
+    return null;
+  }
+  if (dy !== 0) {
+    if (ox < rx || ox > rx + rw) return null;
+    if (dy > 0 && ry > oy + 1) return ry - oy;
+    if (dy < 0 && ry + rh < oy - 1) return oy - (ry + rh);
+    return null;
+  }
+  return null;
+}
+
+function rayIntersectsPointDist(ox, oy, dx, dy, tx, ty, tolerance) {
+  if (dx !== 0) {
+    if (Math.abs(ty - oy) > tolerance) return null;
+    const dist = (tx - ox) * dx;
+    return dist > 1 ? dist : null;
+  }
+  if (dy !== 0) {
+    if (Math.abs(tx - ox) > tolerance) return null;
+    const dist = (ty - oy) * dy;
+    return dist > 1 ? dist : null;
+  }
+  return null;
+}
+
+function updateEnergyBeam() {
+  const segments = [];
+  let impact = null;
+  let receiverHit = false;
+
+  let curX = ENERGY_EMITTER.x;
+  let curY = ENERGY_EMITTER.y;
+  let curDir = ENERGY_EMITTER.dir;
+  const visited = new Set();
+
+  for (let bounce = 0; bounce < 8; bounce++) {
+    const vec = DIR_VECTORS[curDir];
+    const dx = vec.x;
+    const dy = vec.y;
+
+    // Start with playfield boundary distance
+    let bestDist = Infinity;
+    if (dx > 0) bestDist = PLAY_BOUNDS.right - curX;
+    else if (dx < 0) bestDist = curX - PLAY_BOUNDS.left;
+    else if (dy > 0) bestDist = PLAY_BOUNDS.bottom - curY;
+    else if (dy < 0) bestDist = curY - PLAY_BOUNDS.top;
+
+    let hitType = "wall";
+    let hitPrism = null;
+
+    // Check corridor walls
+    for (const wall of CORRIDOR_WALLS) {
+      const d = rayIntersectsRectDist(curX, curY, dx, dy, wall.x, wall.y, wall.w, wall.h);
+      if (d !== null && d < bestDist) {
+        bestDist = d;
+        hitType = "wall";
+        hitPrism = null;
+      }
+    }
+
+    // Check interactive prisms
+    for (const prism of PRISMS) {
+      if (visited.has(prism.id)) continue;
+      const d = rayIntersectsPointDist(curX, curY, dx, dy, prism.x, prism.y, 6);
+      if (d !== null && d < bestDist) {
+        bestDist = d;
+        hitType = "prism";
+        hitPrism = prism;
+      }
+    }
+
+    // Check energy receiver
+    const recDist = rayIntersectsPointDist(
+      curX,
+      curY,
+      dx,
+      dy,
+      ENERGY_RECEIVER.x,
+      ENERGY_RECEIVER.y,
+      ENERGY_RECEIVER.radius * 0.7
+    );
+    if (recDist !== null && recDist < bestDist) {
+      bestDist = recDist;
+      hitType = "receiver";
+      hitPrism = null;
+    }
+
+    const endX = curX + dx * bestDist;
+    const endY = curY + dy * bestDist;
+    segments.push({ x1: curX, y1: curY, x2: endX, y2: endY });
+
+    if (hitType === "prism" && hitPrism) {
+      visited.add(hitPrism.id);
+      curX = hitPrism.x;
+      curY = hitPrism.y;
+      curDir = hitPrism.orientation;
+    } else if (hitType === "receiver") {
+      receiverHit = true;
+      impact = { x: endX, y: endY, isReceiver: true };
+      break;
+    } else {
+      impact = { x: endX, y: endY, isReceiver: false };
+      break;
+    }
+  }
+
+  puzzleState.beamSegments = segments;
+  puzzleState.beamImpact = impact;
+  ENERGY_RECEIVER.active = receiverHit;
+  puzzleState.solved = receiverHit;
+  EXIT_GATE.active = receiverHit;
+
+  if (receiverHit && !puzzleState.scoreAwarded) {
+    gameState.score += 250;
+    puzzleState.scoreAwarded = true;
+  }
+}
+
+// Compute initial beam state on startup
+updateEnergyBeam();
 
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
@@ -347,7 +574,7 @@ function update(deltaTime) {
   let moveX = 0;
   let moveY = 0;
 
-  if (gameState.gameStatus !== "gameOver") {
+  if (gameState.gameStatus !== "gameOver" && gameState.gameStatus !== "levelComplete") {
     if (keys.ArrowLeft || keys.a) moveX -= 1;
     if (keys.ArrowRight || keys.d) moveX += 1;
     if (keys.ArrowUp || keys.w) moveY -= 1;
@@ -394,8 +621,27 @@ function update(deltaTime) {
   // Update patrolling robotic sentries, detection, and health collision
   updateSentries(deltaTime);
 
+  // Update prism interaction proximity, receiver glow, and exit gate activation
+  updatePuzzleSystem(deltaTime);
+
   // Future level-specific update hooks branch here using:
   // gameState.gameStatus and gameState.currentLevel (1..TOTAL_LEVELS)
+}
+
+function updatePuzzleSystem(deltaTime) {
+  puzzleState.nearbyPrism = findNearbyPrism();
+
+  const targetGlow = ENERGY_RECEIVER.active ? 1 : 0;
+  ENERGY_RECEIVER.glowLevel += (targetGlow - ENERGY_RECEIVER.glowLevel) * Math.min(1, deltaTime * 5);
+
+  if (EXIT_GATE.active) {
+    EXIT_GATE.pulse += deltaTime * 3.5;
+
+    const exitDist = Math.hypot(player.x - EXIT_GATE.x, player.y - EXIT_GATE.y);
+    if (exitDist <= EXIT_GATE.radius && gameState.gameStatus !== "gameOver") {
+      gameState.gameStatus = "levelComplete";
+    }
+  }
 }
 
 function updateSentries(deltaTime) {
@@ -1143,6 +1389,346 @@ function drawSpotlightSystem() {
   ctx.restore();
 }
 
+function drawExitGate() {
+  const { x, y, radius, active, pulse } = EXIT_GATE;
+  const glow = active ? 0.65 + 0.35 * Math.sin(pulse) : 0.2;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  if (active) {
+    const portalGlow = ctx.createRadialGradient(0, 0, 4, 0, 0, radius + 22);
+    portalGlow.addColorStop(0, `rgba(0, 255, 195, ${0.42 * glow})`);
+    portalGlow.addColorStop(1, "rgba(0, 255, 195, 0)");
+    ctx.fillStyle = portalGlow;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 22, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Outer hatch frame
+  ctx.fillStyle = active ? "#083038" : "#14202d";
+  ctx.strokeStyle = active ? "#00ffc3" : "#4a5f75";
+  ctx.lineWidth = 2.2;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner rotating airlock ring when active
+  ctx.save();
+  if (active) {
+    ctx.rotate(ambientTime * 1.4);
+  }
+  ctx.setLineDash([7, 5]);
+  ctx.strokeStyle = active ? "#8cffe6" : "rgba(255, 110, 90, 0.45)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 6, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // Center core
+  ctx.fillStyle = active ? "#00ffc3" : "#ff5c6c";
+  ctx.beginPath();
+  ctx.arc(0, 0, 5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.fillStyle = active ? "#8cffe6" : "#ff9aa4";
+  ctx.fillText(active ? "EXIT OPEN" : "LOCKED", 0, radius + 12);
+  ctx.restore();
+}
+
+function drawEnergyEmitter() {
+  const { x, y, dir, radius } = ENERGY_EMITTER;
+  const angle = (dir * Math.PI) / 2;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Cyan source glow
+  const glow = ctx.createRadialGradient(0, 0, 3, 0, 0, radius + 14);
+  glow.addColorStop(0, "rgba(0, 245, 255, 0.45)");
+  glow.addColorStop(1, "rgba(0, 245, 255, 0)");
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius + 14, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.rotate(angle);
+  ctx.fillStyle = "#26394c";
+  ctx.strokeStyle = "#7ea6c4";
+  ctx.lineWidth = 1.6;
+  drawRoundedRectPath(-radius, -radius, radius * 2, radius * 2, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  // Emitter lens nozzle
+  ctx.fillStyle = "#00f5ff";
+  ctx.fillRect(4, -4, radius - 2, 8);
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.arc(0, 0, 4.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+
+  ctx.save();
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#8ceeff";
+  ctx.fillText("EMITTER", x, y - radius - 6);
+  ctx.restore();
+}
+
+function drawPrisms() {
+  for (const prism of PRISMS) {
+    const { x, y, radius, orientation, id } = prism;
+    const isNearby = puzzleState.nearbyPrism === prism;
+    const angle = (orientation * Math.PI) / 2;
+
+    ctx.save();
+    ctx.translate(x, y);
+
+    // Interaction range highlight when player is close enough
+    if (isNearby) {
+      const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 7);
+      ctx.strokeStyle = `rgba(0, 255, 220, ${0.55 + pulse * 0.4})`;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(0, 0, radius + 10, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Metallic pedestal base
+    ctx.fillStyle = "#223447";
+    ctx.strokeStyle = isNearby ? "#00ffe0" : "#6c8ca8";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Rotatable crystal prism & directional nozzle
+    ctx.save();
+    ctx.rotate(angle);
+
+    // Directional output facet / guide arrow
+    ctx.fillStyle = "#00e5ff";
+    ctx.beginPath();
+    ctx.moveTo(radius + 4, 0);
+    ctx.lineTo(4, -6);
+    ctx.lineTo(4, 6);
+    ctx.closePath();
+    ctx.fill();
+
+    // Crystal diamond core
+    ctx.fillStyle = "#b8fbff";
+    ctx.strokeStyle = "#00f5ff";
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(7, 0);
+    ctx.lineTo(0, 7);
+    ctx.lineTo(-7, 0);
+    ctx.lineTo(0, -7);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.restore();
+
+    // Prism ID & nearby [E] prompt
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = isNearby ? "#8cffef" : "rgba(184, 236, 255, 0.85)";
+    ctx.fillText(id, 0, radius + 11);
+
+    if (isNearby) {
+      ctx.fillStyle = "rgba(3, 22, 36, 0.9)";
+      drawRoundedRectPath(-34, -radius - 23, 68, 16, 3);
+      ctx.fill();
+      ctx.strokeStyle = "#00ffe0";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+      ctx.fillStyle = "#b8fff5";
+      ctx.fillText("[E] ROTATE", 0, -radius - 12);
+    }
+
+    ctx.restore();
+  }
+}
+
+function drawEnergyReceiver() {
+  const { x, y, radius, active, glowLevel } = ENERGY_RECEIVER;
+  const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 5);
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Glowing activation halo
+  const haloRadius = radius + 14 + glowLevel * 18;
+  const halo = ctx.createRadialGradient(0, 0, 3, 0, 0, haloRadius);
+  if (active) {
+    halo.addColorStop(0, `rgba(0, 255, 195, ${0.55 + pulse * 0.25})`);
+    halo.addColorStop(0.6, "rgba(0, 229, 255, 0.25)");
+    halo.addColorStop(1, "rgba(0, 255, 195, 0)");
+  } else {
+    halo.addColorStop(0, "rgba(0, 180, 220, 0.16)");
+    halo.addColorStop(1, "rgba(0, 180, 220, 0)");
+  }
+  ctx.fillStyle = halo;
+  ctx.beginPath();
+  ctx.arc(0, 0, haloRadius, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Receiver housing
+  ctx.fillStyle = active ? "#0e3b44" : "#1f3042";
+  ctx.strokeStyle = active ? "#00ffc3" : "#5e7d99";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Inner collector prongs
+  ctx.save();
+  ctx.rotate(active ? ambientTime * 2.4 : 0);
+  ctx.strokeStyle = active ? "#a8ffeb" : "#527391";
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 4; i++) {
+    ctx.rotate(Math.PI / 2);
+    ctx.beginPath();
+    ctx.moveTo(6, 0);
+    ctx.lineTo(radius - 3, 0);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Core crystal
+  ctx.fillStyle = active ? "#b8fff0" : "#2d4c66";
+  ctx.beginPath();
+  ctx.arc(0, 0, 6.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.fillStyle = active ? "#8cffe6" : "#8eb8d4";
+  ctx.fillText(active ? "RECEIVER ON" : "RECEIVER", 0, radius + 12);
+
+  ctx.restore();
+}
+
+function drawEnergyBeam() {
+  const { beamSegments, beamImpact, solved } = puzzleState;
+  if (beamSegments.length === 0) return;
+
+  const flicker = 0.85 + 0.15 * Math.sin(ambientTime * 16);
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // Outer glowing beam sheath
+  ctx.strokeStyle = solved
+    ? `rgba(0, 255, 195, ${0.38 * flicker})`
+    : `rgba(0, 229, 255, ${0.32 * flicker})`;
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  for (const seg of beamSegments) {
+    ctx.moveTo(seg.x1, seg.y1);
+    ctx.lineTo(seg.x2, seg.y2);
+  }
+  ctx.stroke();
+
+  // Mid energy beam
+  ctx.strokeStyle = solved ? "#00ffc3" : "#00e5ff";
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  // Bright plasma core
+  ctx.strokeStyle = "#e6ffff";
+  ctx.lineWidth = 1.6;
+  ctx.stroke();
+
+  // Impact spark at wall or receiver
+  if (beamImpact) {
+    const sparkGrad = ctx.createRadialGradient(
+      beamImpact.x,
+      beamImpact.y,
+      1,
+      beamImpact.x,
+      beamImpact.y,
+      beamImpact.isReceiver ? 16 : 10
+    );
+    sparkGrad.addColorStop(0, "#ffffff");
+    sparkGrad.addColorStop(0.5, solved ? "rgba(0, 255, 195, 0.8)" : "rgba(0, 229, 255, 0.7)");
+    sparkGrad.addColorStop(1, "rgba(0, 229, 255, 0)");
+    ctx.fillStyle = sparkGrad;
+    ctx.beginPath();
+    ctx.arc(beamImpact.x, beamImpact.y, beamImpact.isReceiver ? 16 : 10, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
+function drawPuzzleUI() {
+  ctx.save();
+
+  // Short on-screen prism instruction in clear top-left corridor space
+  ctx.fillStyle = "rgba(4, 18, 34, 0.84)";
+  drawRoundedRectPath(24, 56, 246, 22, 4);
+  ctx.fill();
+  ctx.strokeStyle = puzzleState.solved ? "rgba(0, 255, 195, 0.6)" : "rgba(0, 229, 255, 0.45)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.font = '11px Consolas, "Courier New", monospace';
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = puzzleState.solved ? "#9effea" : "#b8ecff";
+  ctx.fillText(
+    puzzleState.solved
+      ? "BEAM ALIGNED — ENTER EXIT GATE"
+      : "STAND NEAR A PRISM & PRESS [E]",
+    34,
+    67
+  );
+
+  // Clear PUZZLE SOLVED indicator banner (avoids overlapping sentry warning banner)
+  if (puzzleState.solved) {
+    const bannerW = 300;
+    const bannerH = 26;
+    const bannerX = (CANVAS_WIDTH - bannerW) / 2;
+    const bannerY = sentryAlertActive || gameState.gameStatus === "gameOver" ? 82 : 50;
+
+    ctx.fillStyle = "rgba(6, 46, 48, 0.9)";
+    drawRoundedRectPath(bannerX, bannerY, bannerW, bannerH, 4);
+    ctx.fill();
+
+    ctx.strokeStyle = "#00ffc3";
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    ctx.font = 'bold 12px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#c8fff2";
+    ctx.fillText(
+      gameState.gameStatus === "levelComplete"
+        ? "PUZZLE SOLVED — SECTOR CLEARED! (R: REPLAY)"
+        : "PUZZLE SOLVED — EXIT ACTIVATED!",
+      CANVAS_WIDTH / 2,
+      bannerY + bannerH / 2
+    );
+  }
+
+  ctx.restore();
+}
+
 function drawSentry(sentry) {
   const { x, y, radius, detectionRadius, angle, playerDetected, id } = sentry;
   const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 6);
@@ -1591,11 +2177,17 @@ function draw() {
   drawWaterParticles();
   drawDepthVignette();
   drawSpotlightSystem();
+  drawExitGate();
+  drawEnergyEmitter();
+  drawEnergyReceiver();
+  drawPrisms();
+  drawEnergyBeam();
   for (const sentry of SENTRIES) {
     drawSentry(sentry);
   }
   drawPlayer();
   drawSentryWarningBanner();
+  drawPuzzleUI();
   drawHUD();
 }
 
