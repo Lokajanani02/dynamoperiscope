@@ -73,6 +73,7 @@ const SENTRIES = [
     radius: 15,
     detectionRadius: 72,
     speed: 88,
+    baseSpeed: 88,
     direction: 1,
     progress: 0,
     angle: 0,
@@ -117,9 +118,16 @@ const ENERGY_EMITTER = {
 };
 
 const PRISMS = [
-  { id: "P1", x: 280, y: 275, radius: 14, orientation: 1 }, // Align to 0 (Right)
-  { id: "P2", x: 590, y:
-  { id: "P3", x: 590, y: 464, radius: 14, orientation: 2 }  // Align to 0 (Right)
+  { id: "P1", x: 280, y: 275, radius: 14, orientation: 1, targetOrientation: 0, rotationAngle: Math.PI / 2, rotationTarget: Math.PI / 2, rotationTimer: 1 },
+  { id: "P2", x: 590, y: 275, radius: 14, orientation: 1, targetOrientation: 1, rotationAngle: Math.PI / 2, rotationTarget: Math.PI / 2, rotationTimer: 1 },
+  { id: "P3", x: 590, y: 464, radius: 14, orientation: 2, targetOrientation: 0, rotationAngle: Math.PI, rotationTarget: Math.PI, rotationTimer: 1 }
+];
+
+const SAFE_CORRIDOR_SEGMENTS = [
+  { x1: 280, y1: 101, x2: 280, y2: 258, requiredAlignments: 1 },
+  { x1: 298, y1: 275, x2: 572, y2: 275, requiredAlignments: 2 },
+  { x1: 590, y1: 293, x2: 590, y2: 446, requiredAlignments: 3 },
+  { x1: 608, y1: 464, x2: 717, y2: 464, requiredAlignments: 3 }
 ];
 
 const ENERGY_RECEIVER = {
@@ -143,8 +151,21 @@ const puzzleState = {
   scoreAwarded: false,
   nearbyPrism: null,
   beamSegments: [],
-  beamImpact: null
+  beamImpact: null,
+  alignedPrisms: 0,
+  alignmentComplete: false,
+  safeCorridorActive: false,
+  activationFeedback: 0
 };
+
+// Five-level campaign progression (Phase 9)
+const LEVEL_CONFIGS = [
+  { name: "TURBINE CHAMBER", sentrySpeed: 1, detection: 72, surgeBase: 50, surgePeak: 95 },
+  { name: "COOLANT RELAY", sentrySpeed: 1.12, detection: 76, surgeBase: 52, surgePeak: 96 },
+  { name: "INDUCTION CORE", sentrySpeed: 1.24, detection: 80, surgeBase: 54, surgePeak: 97 },
+  { name: "PRESSURE VAULT", sentrySpeed: 1.36, detection: 84, surgeBase: 56, surgePeak: 98 },
+  { name: "COMMAND TURBINE", sentrySpeed: 1.48, detection: 88, surgeBase: 58, surgePeak: 99 }
+];
 
 // Backspin torque & periodic turbine surge system (Phase 8)
 const torqueSystem = {
@@ -314,9 +335,13 @@ window.addEventListener(
   (event) => {
     if (
       (event.key === "r" || event.key === "R" || event.code === "KeyR") &&
-      (gameState.gameStatus === "gameOver" || gameState.gameStatus === "levelComplete")
+      (gameState.gameStatus === "gameOver" || gameState.gameStatus === "levelComplete" || gameState.gameStatus === "campaignComplete")
     ) {
-      resetPlayerStatus();
+      if (gameState.gameStatus === "levelComplete") {
+        advanceCampaignLevel();
+      } else {
+        resetPlayerStatus();
+      }
       return;
     }
 
@@ -412,10 +437,20 @@ function resetPlayerStatus() {
 
   if (wasLevelComplete) {
     PRISMS[0].orientation = 1;
-    PRISMS[1].orientation = 0;
+    PRISMS[1].orientation = 1;
     PRISMS[2].orientation = 2;
+    for (const prism of PRISMS) {
+      prism.rotationTarget = prism.orientation * (Math.PI / 2);
+      prism.rotationAngle = prism.rotationTarget;
+      prism.rotationTimer = 1;
+    }
     ENERGY_RECEIVER.glowLevel = 0;
+    ENERGY_RECEIVER.active = false;
+    EXIT_GATE.active = false;
+    EXIT_GATE.pulse = 0;
+    puzzleState.solved = false;
     puzzleState.scoreAwarded = false;
+    puzzleState.activationFeedback = 0;
     gameState.score = 0;
     updateEnergyBeam();
   }
@@ -437,9 +472,10 @@ function findNearbyPrism() {
 
 function tryRotateNearbyPrism() {
   const prism = findNearbyPrism();
-  if (!prism) return;
+  if (!prism || prism.rotationTimer < 1) return;
 
-  // Rotate prism clockwise by 90 degrees
+  prism.rotationTarget += Math.PI / 2;
+  prism.rotationTimer = 0;
   prism.orientation = (prism.orientation + 1) % 4;
   updateEnergyBeam();
 }
@@ -556,13 +592,29 @@ function updateEnergyBeam() {
     }
   }
 
+  const wasCorridorActive = puzzleState.safeCorridorActive;
+  const alignedPrisms = PRISMS.filter(
+    (prism) => prism.orientation === prism.targetOrientation
+  ).length;
+  const alignmentComplete = alignedPrisms === PRISMS.length;
+  const safeCorridorActive = receiverHit && alignmentComplete;
+
   puzzleState.beamSegments = segments;
   puzzleState.beamImpact = impact;
-  ENERGY_RECEIVER.active = receiverHit;
-  puzzleState.solved = receiverHit;
-  EXIT_GATE.active = receiverHit;
+  puzzleState.alignedPrisms = alignedPrisms;
+  puzzleState.alignmentComplete = alignmentComplete;
+  puzzleState.safeCorridorActive = safeCorridorActive;
+  puzzleState.solved = safeCorridorActive;
+  ENERGY_RECEIVER.active = safeCorridorActive;
+  EXIT_GATE.active = safeCorridorActive;
 
-  if (receiverHit && !puzzleState.scoreAwarded) {
+  if (safeCorridorActive && !wasCorridorActive) {
+    puzzleState.activationFeedback = 3;
+  } else if (!safeCorridorActive) {
+    puzzleState.activationFeedback = 0;
+  }
+
+  if (safeCorridorActive && !puzzleState.scoreAwarded) {
     gameState.score += 250;
     puzzleState.scoreAwarded = true;
   }
@@ -738,6 +790,21 @@ function updateTorqueSystem(deltaTime) {
 
 function updatePuzzleSystem(deltaTime) {
   puzzleState.nearbyPrism = findNearbyPrism();
+
+  for (const prism of PRISMS) {
+    if (prism.rotationTimer < 1) {
+      prism.rotationTimer = Math.min(1, prism.rotationTimer + deltaTime / 0.28);
+      const progress = prism.rotationTimer;
+      const easedProgress = 1 - Math.pow(1 - progress, 3);
+      const startAngle = prism.rotationTarget - Math.PI / 2;
+      prism.rotationAngle = startAngle + (prism.rotationTarget - startAngle) * easedProgress;
+      if (progress === 1) prism.rotationAngle = prism.rotationTarget;
+    }
+  }
+
+  if (puzzleState.activationFeedback > 0) {
+    puzzleState.activationFeedback = Math.max(0, puzzleState.activationFeedback - deltaTime);
+  }
 
   const targetGlow = ENERGY_RECEIVER.active ? 1 : 0;
   ENERGY_RECEIVER.glowLevel += (targetGlow - ENERGY_RECEIVER.glowLevel) * Math.min(1, deltaTime * 5);
@@ -1627,7 +1694,8 @@ function drawPrisms() {
   for (const prism of PRISMS) {
     const { x, y, radius, orientation, id } = prism;
     const isNearby = puzzleState.nearbyPrism === prism;
-    const angle = (orientation * Math.PI) / 2;
+    const aligned = orientation === prism.targetOrientation;
+    const angle = prism.rotationAngle;
 
     ctx.save();
     ctx.translate(x, y);
@@ -1644,7 +1712,7 @@ function drawPrisms() {
 
     // Metallic pedestal base
     ctx.fillStyle = "#223447";
-    ctx.strokeStyle = isNearby ? "#00ffe0" : "#6c8ca8";
+    ctx.strokeStyle = aligned ? "#00ffc3" : (isNearby ? "#00ffe0" : "#6c8ca8");
     ctx.lineWidth = 1.6;
     ctx.beginPath();
     ctx.arc(0, 0, radius, 0, Math.PI * 2);
@@ -1677,13 +1745,20 @@ function drawPrisms() {
     ctx.fill();
     ctx.stroke();
 
+    ctx.strokeStyle = aligned ? "#00ffc3" : "rgba(255, 184, 51, 0.9)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(-radius - 7, 0);
+    ctx.lineTo(-radius - 2, 0);
+    ctx.stroke();
+
     ctx.restore();
 
     // Prism ID & nearby [E] prompt
     ctx.font = 'bold 8px Consolas, "Courier New", monospace';
     ctx.textAlign = "center";
-    ctx.fillStyle = isNearby ? "#8cffef" : "rgba(184, 236, 255, 0.85)";
-    ctx.fillText(id, 0, radius + 11);
+    ctx.fillStyle = aligned ? "#00ffc3" : (isNearby ? "#8cffef" : "rgba(184, 236, 255, 0.85)");
+    ctx.fillText(`${id} ${aligned ? "ALIGNED" : "ROTATE"}`, 0, radius + 11);
 
     if (isNearby) {
       ctx.fillStyle = "rgba(3, 22, 36, 0.9)";
@@ -1702,6 +1777,34 @@ function drawPrisms() {
   }
 }
 
+function drawSafeCorridor() {
+  ctx.save();
+  ctx.lineCap = "round";
+
+  for (const segment of SAFE_CORRIDOR_SEGMENTS) {
+    const active = PRISMS.slice(0, segment.requiredAlignments).every(
+      (prism) => prism.orientation === prism.targetOrientation
+    );
+    ctx.strokeStyle = active ? "rgba(0, 255, 195, 0.2)" : "rgba(255, 92, 108, 0.11)";
+    ctx.lineWidth = 13;
+    ctx.beginPath();
+    ctx.moveTo(segment.x1, segment.y1);
+    ctx.lineTo(segment.x2, segment.y2);
+    ctx.stroke();
+
+    ctx.strokeStyle = active ? "rgba(0, 255, 195, 0.72)" : "rgba(255, 120, 130, 0.36)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash(active ? [] : [5, 6]);
+    ctx.beginPath();
+    ctx.moveTo(segment.x1, segment.y1);
+    ctx.lineTo(segment.x2, segment.y2);
+    ctx.stroke();
+  }
+
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
 function drawEnergyReceiver() {
   const { x, y, radius, active, glowLevel } = ENERGY_RECEIVER;
   const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 5);
@@ -1714,11 +1817,11 @@ function drawEnergyReceiver() {
   const halo = ctx.createRadialGradient(0, 0, 3, 0, 0, haloRadius);
   if (active) {
     halo.addColorStop(0, `rgba(0, 255, 195, ${0.55 + pulse * 0.25})`);
-    halo.addColorStop(0.6, "rgba(0, 229, 255, 0.25)");
-    halo.addColorStop(1, "rgba(0, 255, 195, 0)");
+    halo.addColorStop(0.6, "rgba(0, 255, 195, 0)");
+ 
   } else {
-    halo.addColorStop(0, "rgba(0, 180, 220, 0.16)");
-    halo.addColorStop(1, "rgba(0, 180, 220, 0)");
+    halo.addColorStop(0, "rgba(255, 92, 108, 0.35)");
+    halo.addColorStop(0.6, "rgba(255, 255, 255, 0.1)");
   }
   ctx.fillStyle = halo;
   ctx.beginPath();
@@ -1877,6 +1980,17 @@ function drawStatusBanner(text, y, bgColor, borderColor, textColor) {
 function drawAlertBanners() {
   let nextY = 50;
 
+  if (gameState.gameStatus === "campaignComplete") {
+    drawStatusBanner(
+      "CAMPAIGN COMPLETE — ALL SECTORS CLEARED (R: RESTART)",
+      nextY,
+      "rgba(6, 46, 48, 0.92)",
+      "#00ffc3",
+      "#c8fff2"
+    );
+    return;
+  }
+
   // 1. Sentry / Game Over warning banner
   if (sentryAlertActive || gameState.gameStatus === "gameOver") {
     const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 8);
@@ -1938,7 +2052,7 @@ function drawPuzzleUI() {
 
   // Short on-screen prism instruction in clear top-left corridor space
   ctx.fillStyle = "rgba(4, 18, 34, 0.84)";
-  drawRoundedRectPath(24, 56, 246, 22, 4);
+  drawRoundedRectPath(24, 56, 330, 22, 4);
   ctx.fill();
   ctx.strokeStyle = puzzleState.solved ? "rgba(0, 255, 195, 0.6)" : "rgba(0, 229, 255, 0.45)";
   ctx.lineWidth = 1;
@@ -1949,11 +2063,20 @@ function drawPuzzleUI() {
   ctx.fillStyle = puzzleState.solved ? "#9effea" : "#b8ecff";
   ctx.fillText(
     puzzleState.solved
-      ? "BEAM ALIGNED — ENTER EXIT GATE"
-      : "STAND NEAR A PRISM & PRESS [E]",
+      ? "SAFE CORRIDOR ACTIVE — ENTER EXIT GATE"
+      : `SAFE CORRIDOR ${puzzleState.alignedPrisms}/3 — ALIGN STALKS WITH [E]`,
     34,
     67
   );
+
+  if (puzzleState.activationFeedback > 0) {
+    const feedbackAlpha = Math.min(1, puzzleState.activationFeedback);
+    ctx.globalAlpha = feedbackAlpha;
+    ctx.fillStyle = "#00ffc3";
+    ctx.font = 'bold 12px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillText("SAFE CORRIDOR ACTIVATED", CANVAS_WIDTH / 2, 100);
+  }
 
   ctx.restore();
 }
@@ -2032,7 +2155,7 @@ function drawSentry(sentry) {
 
   // Sentry label
   ctx.font = 'bold 8px Consolas, "Courier New", monospace';
-  ctx.fillStyle = playerDetected ? "#ff8a95" : "rgba(255, 182, 138, 0.85)";
+  ctx.fillStyle = playerDetected ? "#ff8a95" : "rgba(255,182,138,0.85)";
   ctx.textAlign = "center";
   ctx.fillText(id, 0, radius + 12);
   ctx.textAlign = "left";
@@ -2268,7 +2391,7 @@ function drawHUD() {
   ctx.fillStyle = "#b8ecff";
 
   const metrics = [
-    `LEVEL: ${gameState.currentLevel}/${TOTAL_LEVELS}`,
+    `L${gameState.currentLevel}: ${LEVEL_CONFIGS[gameState.currentLevel - 1].name}`,
     `STATUS: ${gameState.gameStatus.toUpperCase()}`,
     `SCORE: ${gameState.score}`,
     `TORQUE: ${gameState.torque}%`,
@@ -2342,51 +2465,59 @@ function drawHUD() {
   ctx.textAlign = "left";
 }
 
+function configureCampaignLevel() {
+  const level = LEVEL_CONFIGS[gameState.currentLevel - 1];
+  torqueSystem.baseTorque = level.surgeBase;
+  torqueSystem.peakTorque = level.surgePeak;
+  torqueSystem.currentTorque = level.surgeBase;
+  gameState.torque = level.surgeBase;
+
+  for (const sentry of SENTRIES) {
+    sentry.speed = sentry.baseSpeed * level.sentrySpeed;
+    sentry.detectionRadius = level.detection;
+  }
+}
+
+function advanceCampaignLevel() {
+  if (gameState.currentLevel < TOTAL_LEVELS) {
+    gameState.currentLevel += 1;
+  } else {
+    gameState.gameStatus = "campaignComplete";
+    return;
+  }
+
+  configureCampaignLevel();
+  resetPlayerStatus();
+  player.x = START_PAD.x;
+  player.y = START_PAD.y;
+  gameState.gameStatus = "ready";
+}
+
+// 7. CONTINUOUS GAME LOOP
 function draw() {
   ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
-
   drawUnderwaterBackdrop();
   drawPipeNetwork();
-
-  for (const platform of METAL_PLATFORMS) {
-    drawMetalPlatform(platform);
-  }
+  for (const platform of METAL_PLATFORMS) drawMetalPlatform(platform);
   drawStartingPad();
-  for (const wall of CORRIDOR_WALLS) {
-    drawCorridorWall(wall);
-  }
-  for (const chamber of PRESSURE_CHAMBERS) {
-    drawPressureChamber(chamber);
-  }
-  for (const coil of ELECTRICAL_COILS) {
-    drawElectricalCoil(coil);
-  }
-  for (const turbine of TURBINES) {
-    drawHydroTurbine(turbine);
-  }
-
+  for (const wall of CORRIDOR_WALLS) drawCorridorWall(wall);
+  for (const chamber of PRESSURE_CHAMBERS) drawPressureChamber(chamber);
+  for (const coil of ELECTRICAL_COILS) drawElectricalCoil(coil);
+  for (const turbine of TURBINES) drawHydroTurbine(turbine);
   drawPerimeterBulkheads();
-
-  for (const panel of INDICATOR_PANELS) {
-    drawIndicatorPanel(panel);
-  }
-  for (const light of WARNING_LIGHTS) {
-    drawWarningLight(light);
-  }
-
-  // Subtle environmental hydrodynamic pulse during backspin torque surges
+  for (const panel of INDICATOR_PANELS) drawIndicatorPanel(panel);
+  for (const light of WARNING_LIGHTS) drawWarningLight(light);
   drawTorqueEnvironmentalPulse();
   drawWaterParticles();
   drawDepthVignette();
   drawSpotlightSystem();
+  drawSafeCorridor();
   drawExitGate();
   drawEnergyEmitter();
   drawEnergyReceiver();
   drawPrisms();
   drawEnergyBeam();
-  for (const sentry of SENTRIES) {
-    drawSentry(sentry);
-  }
+  for (const sentry of SENTRIES) drawSentry(sentry);
   drawPlayer();
   drawPuzzleUI();
   drawAlertBanners();
