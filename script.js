@@ -19,7 +19,8 @@ const gameState = {
   torque: 50,
   visibility: 100,
   playerHealth: 100,
-  checkpointsReached: 0
+  checkpointsReached: 0,
+  pressure: 24
 };
 
 const TOTAL_LEVELS = 5;
@@ -138,6 +139,29 @@ const CHECKPOINTS = [
 ];
 
 let checkpointFeedbackTimer = 0;
+
+const PRESSURE_ZONES = [
+  { id: "TURBINE A PRESSURE FRONT", x: 265, y: 178, w: 84, h: 82, pressure: 78 },
+  { id: "CROSSFLOW PRESSURE CHANNEL", x: 548, y: 230, w: 82, h: 148, pressure: 92 },
+  { id: "DISCHARGE PRESSURE FRONT", x: 610, y: 405, w: 140, h: 38, pressure: 72 }
+];
+
+const PRESSURE_SAFE_ZONES = [
+  { x: START_PAD.x, y: START_PAD.y, radius: 42 },
+  ...CHECKPOINTS.map(({ x, y }) => ({ x, y, radius: 34 })),
+  { x: 735, y: 464, radius: 38 }
+];
+
+const pressureSystem = {
+  currentPressure: gameState.pressure,
+  targetPressure: gameState.pressure,
+  warningThreshold: 70,
+  riseRate: 34,
+  recoveryRate: 27,
+  movementResistance: 0,
+  activeZone: null,
+  pulseTime: 0
+};
 
 const ENERGY_RECEIVER = {
   x: 735,
@@ -441,6 +465,11 @@ function resetPlayerStatus() {
   player.hitFlashTimer = 0;
   gameState.playerHealth = 100;
   gameState.torque = torqueSystem.baseTorque;
+  gameState.pressure = 24;
+  pressureSystem.currentPressure = 24;
+  pressureSystem.targetPressure = 24;
+  pressureSystem.movementResistance = 0;
+  pressureSystem.activeZone = null;
   gameState.gameStatus = "ready";
   torqueSystem.currentTorque = torqueSystem.baseTorque;
   torqueSystem.phase = "normal";
@@ -667,6 +696,7 @@ function update(deltaTime) {
 
   // Update backspin torque & periodic turbine surges
   updateTorqueSystem(deltaTime);
+  updatePressureSystem(deltaTime);
 
   // Update ONLY the player's position from the centralized keys object + mild surge current
   let moveX = 0;
@@ -702,7 +732,8 @@ function update(deltaTime) {
     (torqueSystem.currentTorque - torqueSystem.baseTorque) /
       (torqueSystem.peakTorque - torqueSystem.baseTorque)
   );
-  const effectiveSpeed = player.speed * (1 - 0.14 * currentSurge);
+  const effectiveSpeed =
+    player.speed * (1 - 0.14 * currentSurge) * (1 - pressureSystem.movementResistance);
   let driftX = 0;
   let driftY = 0;
 
@@ -802,6 +833,36 @@ function updateTorqueSystem(deltaTime) {
   }
 
   gameState.torque = Math.round(torqueSystem.currentTorque);
+}
+
+function updatePressureSystem(deltaTime) {
+  pressureSystem.pulseTime += deltaTime;
+  const safeZone = PRESSURE_SAFE_ZONES.some(
+    (zone) => Math.hypot(player.x - zone.x, player.y - zone.y) <= zone.radius
+  );
+  pressureSystem.activeZone = PRESSURE_ZONES.find(
+    (zone) =>
+      player.x >= zone.x &&
+      player.x <= zone.x + zone.w &&
+      player.y >= zone.y &&
+      player.y <= zone.y + zone.h
+  ) || null;
+
+  pressureSystem.targetPressure = safeZone
+    ? 18
+    : pressureSystem.activeZone
+      ? pressureSystem.activeZone.pressure
+      : 24;
+
+  const pressureDelta = pressureSystem.targetPressure - pressureSystem.currentPressure;
+  const adjustmentRate = pressureDelta > 0 ? pressureSystem.riseRate : pressureSystem.recoveryRate;
+  pressureSystem.currentPressure +=
+    Math.sign(pressureDelta) * Math.min(Math.abs(pressureDelta), adjustmentRate * deltaTime);
+  pressureSystem.movementResistance = Math.min(
+    0.24,
+    Math.max(0, (pressureSystem.currentPressure - 45) * 0.0048)
+  );
+  gameState.pressure = Math.round(pressureSystem.currentPressure);
 }
 
 function updatePuzzleSystem(deltaTime) {
@@ -1858,6 +1919,60 @@ function drawSafeCorridor() {
   ctx.restore();
 }
 
+function drawPressureZones() {
+  ctx.save();
+  for (const zone of PRESSURE_ZONES) {
+    const active = pressureSystem.activeZone === zone;
+    const pulse = 0.5 + 0.5 * Math.sin(pressureSystem.pulseTime * 3);
+    ctx.fillStyle = active
+      ? `rgba(255, 92, 108, ${0.08 + pulse * 0.04})`
+      : "rgba(255, 92, 108, 0.035)";
+    ctx.fillRect(zone.x, zone.y, zone.w, zone.h);
+    ctx.strokeStyle = active ? `rgba(255, 110, 115, ${0.55 + pulse * 0.35})` : "rgba(255, 145, 130, 0.3)";
+    ctx.lineWidth = active ? 2 : 1;
+    ctx.setLineDash(active ? [] : [5, 6]);
+    ctx.strokeRect(zone.x, zone.y, zone.w, zone.h);
+    ctx.setLineDash([]);
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = active ? "#ffd5cf" : "rgba(255, 190, 180, 0.72)";
+    ctx.fillText(`${zone.id} ${zone.pressure}%`, zone.x + zone.w / 2, zone.y + 10);
+  }
+
+  for (const zone of PRESSURE_SAFE_ZONES) {
+    ctx.strokeStyle = "rgba(0, 255, 195, 0.28)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 5]);
+    ctx.beginPath();
+    ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+
+  if (gameState.pressure >= 45) {
+    const pulse = 0.5 + 0.5 * Math.sin(pressureSystem.pulseTime * 5);
+    ctx.strokeStyle = `rgba(255, 120, 110, ${(gameState.pressure / 100) * (0.12 + pulse * 0.12)})`;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(player.x, player.y, 26 + pulse * 8, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  if (pressureSystem.activeZone) {
+    for (let index = 0; index < 3; index += 1) {
+      const rise = (pressureSystem.pulseTime * 24 + index * 13) % 42;
+      const bubbleX = player.x + Math.sin(pressureSystem.pulseTime * 2 + index * 2) * (8 + index * 3);
+      ctx.globalAlpha = 0.45 - rise / 110;
+      ctx.strokeStyle = "#9befff";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.arc(bubbleX, player.y - rise, 2 + (index % 2), 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
 function drawEnergyReceiver() {
   const { x, y, radius, active, glowLevel } = ENERGY_RECEIVER;
   const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 5);
@@ -2092,6 +2207,18 @@ function drawAlertBanners() {
       `rgba(58, 22, 8, ${0.82 + pulse * 0.14})`,
       `rgba(255, 120, 55, ${0.7 + pulse * 0.3})`,
       "#ffe2d1"
+    );
+    nextY += 32;
+  }
+
+  if (gameState.pressure >= pressureSystem.warningThreshold) {
+    const pulse = 0.5 + 0.5 * Math.sin(pressureSystem.pulseTime * 8);
+    drawStatusBanner(
+      `HIGH HYDROSTATIC PRESSURE // ${gameState.pressure}% // MOVEMENT RESISTED`,
+      nextY,
+      `rgba(58, 18, 24, ${0.82 + pulse * 0.12})`,
+      `rgba(255, 105, 110, ${0.65 + pulse * 0.3})`,
+      "#ffe2e2"
     );
     nextY += 32;
   }
@@ -2514,6 +2641,9 @@ function drawHUD() {
   ctx.fillText(`INPUT: ${inputLabel}   |   ${posLabel}`, 20, CANVAS_HEIGHT - 21);
   ctx.fillStyle = gameState.checkpointsReached === CHECKPOINTS.length ? "#00ffc3" : "#ffca65";
   ctx.fillText(`CHECKPOINTS: ${gameState.checkpointsReached}/${CHECKPOINTS.length}`, 365, CANVAS_HEIGHT - 21);
+  ctx.font = 'bold 11px Consolas, "Courier New", monospace';
+  ctx.fillStyle = gameState.pressure >= pressureSystem.warningThreshold ? "#ff777d" : "#9befff";
+  ctx.fillText(`PRESSURE: ${gameState.pressure}%`, 555, CANVAS_HEIGHT - 21);
 
   ctx.textAlign = "right";
   if (sentryAlertActive) {
@@ -2576,6 +2706,7 @@ function draw() {
   drawWaterParticles();
   drawDepthVignette();
   drawSpotlightSystem();
+  drawPressureZones();
   drawSafeCorridor();
   drawExitGate();
   drawEnergyEmitter();
