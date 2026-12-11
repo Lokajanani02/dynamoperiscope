@@ -39,7 +39,9 @@ const player = {
   speed: 225,     // pixels per second
   facing: 1,      // 1 = facing right, -1 = facing left
   isMoving: false,
-  strideTime: 0
+  strideTime: 0,
+  damageCooldown: 0,
+  hitFlashTimer: 0
 };
 
 // Starting pad marker near the turbine chamber entrance
@@ -57,6 +59,44 @@ const spotlight = {
   inBeam: false,
   currentVisibility: gameState.visibility
 };
+
+// Patrolling robotic security sentries (Phase 6)
+const SENTRIES = [
+  {
+    id: "SENTRY-01",
+    x: 305,
+    y: 204,
+    startX: 305,
+    startY: 204,
+    endX: 522,
+    endY: 204,
+    radius: 15,
+    detectionRadius: 72,
+    speed: 88,
+    direction: 1,
+    progress: 0,
+    angle: 0,
+    playerDetected: false
+  },
+  {
+    id: "SENTRY-02",
+    x: 805,
+    y: 455,
+    startX: 805,
+    startY: 215,
+    endX: 805,
+    endY: 455,
+    radius: 15,
+    detectionRadius: 72,
+    speed: 96,
+    direction: -1,
+    progress: 240,
+    angle: -Math.PI / 2,
+    playerDetected: false
+  }
+];
+
+let sentryAlertActive = false;
 
 // 3. FACILITY ENVIRONMENT DATA (Single-Screen 900x550 Layout)
 const TURBINES = [
@@ -209,6 +249,11 @@ function resolveMovementKey(event) {
 window.addEventListener(
   "keydown",
   (event) => {
+    if ((event.key === "r" || event.key === "R" || event.code === "KeyR") && gameState.gameStatus === "gameOver") {
+      resetPlayerStatus();
+      return;
+    }
+
     const keyName = resolveMovementKey(event);
     if (keyName) {
       // Prevent arrow keys from scrolling the browser page
@@ -267,9 +312,28 @@ function isCollidingWithWalls(cx, cy, radius) {
   return false;
 }
 
+function resetPlayerStatus() {
+  player.x = START_PAD.x;
+  player.y = START_PAD.y;
+  player.facing = 1;
+  player.isMoving = false;
+  player.damageCooldown = 0;
+  player.hitFlashTimer = 0;
+  gameState.playerHealth = 100;
+  gameState.gameStatus = "ready";
+  clearKeys();
+}
+
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
   ambientTime += deltaTime;
+
+  if (player.damageCooldown > 0) {
+    player.damageCooldown = Math.max(0, player.damageCooldown - deltaTime);
+  }
+  if (player.hitFlashTimer > 0) {
+    player.hitFlashTimer = Math.max(0, player.hitFlashTimer - deltaTime);
+  }
 
   // Update floating water particles
   for (const particle of waterParticles) {
@@ -283,10 +347,12 @@ function update(deltaTime) {
   let moveX = 0;
   let moveY = 0;
 
-  if (keys.ArrowLeft || keys.a) moveX -= 1;
-  if (keys.ArrowRight || keys.d) moveX += 1;
-  if (keys.ArrowUp || keys.w) moveY -= 1;
-  if (keys.ArrowDown || keys.s) moveY += 1;
+  if (gameState.gameStatus !== "gameOver") {
+    if (keys.ArrowLeft || keys.a) moveX -= 1;
+    if (keys.ArrowRight || keys.d) moveX += 1;
+    if (keys.ArrowUp || keys.w) moveY -= 1;
+    if (keys.ArrowDown || keys.s) moveY += 1;
+  }
 
   player.isMoving = moveX !== 0 || moveY !== 0;
 
@@ -325,8 +391,84 @@ function update(deltaTime) {
   spotlight.angle = (spotlight.angle + spotlight.speed * deltaTime) % (Math.PI * 2);
   updateSpotlightVisibility(deltaTime);
 
+  // Update patrolling robotic sentries, detection, and health collision
+  updateSentries(deltaTime);
+
   // Future level-specific update hooks branch here using:
   // gameState.gameStatus and gameState.currentLevel (1..TOTAL_LEVELS)
+}
+
+function updateSentries(deltaTime) {
+  let anyDetected = false;
+
+  for (const sentry of SENTRIES) {
+    const segDx = sentry.endX - sentry.startX;
+    const segDy = sentry.endY - sentry.startY;
+    const segLen = Math.hypot(segDx, segDy);
+
+    if (segLen > 0) {
+      const ux = segDx / segLen;
+      const uy = segDy / segLen;
+
+      let nextProgress = sentry.progress + sentry.speed * sentry.direction * deltaTime;
+
+      // Reverse direction smoothly at patrol boundaries
+      if (nextProgress >= segLen) {
+        nextProgress = segLen;
+        sentry.direction = -1;
+      } else if (nextProgress <= 0) {
+        nextProgress = 0;
+        sentry.direction = 1;
+      }
+
+      const candX = sentry.startX + ux * nextProgress;
+      const candY = sentry.startY + uy * nextProgress;
+
+      // Guard against corridor walls and playfield boundaries
+      const insideBounds =
+        candX >= PLAY_BOUNDS.left + sentry.radius &&
+        candX <= PLAY_BOUNDS.right - sentry.radius &&
+        candY >= PLAY_BOUNDS.top + sentry.radius &&
+        candY <= PLAY_BOUNDS.bottom - sentry.radius;
+
+      if (insideBounds && !isCollidingWithWalls(candX, candY, sentry.radius)) {
+        sentry.progress = nextProgress;
+        sentry.x = candX;
+        sentry.y = candY;
+      } else {
+        sentry.direction *= -1;
+      }
+
+      sentry.angle = Math.atan2(uy * sentry.direction, ux * sentry.direction);
+    }
+
+    // Detection radius check
+    const dx = player.x - sentry.x;
+    const dy = player.y - sentry.y;
+    const dist = Math.hypot(dx, dy);
+
+    sentry.playerDetected = dist <= sentry.detectionRadius;
+    if (sentry.playerDetected) {
+      anyDetected = true;
+    }
+
+    // Sentry-player physical collision -> reduce playerHealth with brief cooldown
+    if (
+      dist <= player.radius + sentry.radius &&
+      player.damageCooldown <= 0 &&
+      gameState.playerHealth > 0
+    ) {
+      gameState.playerHealth = Math.max(0, gameState.playerHealth - 20);
+      player.damageCooldown = 1.0;
+      player.hitFlashTimer = 0.35;
+
+      if (gameState.playerHealth === 0) {
+        gameState.gameStatus = "gameOver";
+      }
+    }
+  }
+
+  sentryAlertActive = anyDetected;
 }
 
 function updateSpotlightVisibility(deltaTime) {
@@ -1001,6 +1143,126 @@ function drawSpotlightSystem() {
   ctx.restore();
 }
 
+function drawSentry(sentry) {
+  const { x, y, radius, detectionRadius, angle, playerDetected, id } = sentry;
+  const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 6);
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Detection radius zone
+  ctx.fillStyle = playerDetected
+    ? `rgba(255, 45, 65, ${0.14 + pulse * 0.1})`
+    : "rgba(255, 80, 70, 0.07)";
+  ctx.beginPath();
+  ctx.arc(0, 0, detectionRadius, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.setLineDash([6, 5]);
+  ctx.lineDashOffset = -ambientTime * 22;
+  ctx.strokeStyle = playerDetected
+    ? `rgba(255, 70, 85, ${0.7 + pulse * 0.3})`
+    : "rgba(255, 110, 85, 0.42)";
+  ctx.lineWidth = playerDetected ? 1.8 : 1.2;
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Robotic chassis (distinct dark gunmetal & crimson/amber drone design)
+  ctx.save();
+  ctx.rotate(angle);
+
+  // Four armored stabilizer prongs
+  ctx.fillStyle = "#343e4a";
+  ctx.strokeStyle = "#8a96a3";
+  ctx.lineWidth = 1.1;
+  for (let i = 0; i < 4; i++) {
+    ctx.rotate(Math.PI / 2);
+    ctx.fillRect(radius - 4, -3, 6, 6);
+    ctx.strokeRect(radius - 4, -3, 6, 6);
+  }
+
+  // Main armored drone hull
+  const hullGrad = ctx.createRadialGradient(-3, -3, 2, 0, 0, radius);
+  hullGrad.addColorStop(0, "#4c5866");
+  hullGrad.addColorStop(0.6, "#252e38");
+  hullGrad.addColorStop(1, "#12171e");
+  ctx.fillStyle = hullGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = playerDetected ? "#ff4d5a" : "#ff8c42";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Hazard trim ring
+  ctx.strokeStyle = "rgba(255, 184, 51, 0.65)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 5, -0.8, 0.8);
+  ctx.stroke();
+
+  // Forward crimson scanner lens
+  ctx.fillStyle = playerDetected ? "#ff2e43" : "#ff6b3d";
+  ctx.beginPath();
+  ctx.arc(5, 0, 5, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = "#ffd6d6";
+  ctx.beginPath();
+  ctx.arc(6.5, -1, 1.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+
+  // Sentry label
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = playerDetected ? "#ff8a95" : "rgba(255, 182, 138, 0.85)";
+  ctx.textAlign = "center";
+  ctx.fillText(id, 0, radius + 12);
+  ctx.textAlign = "left";
+
+  ctx.restore();
+}
+
+function drawSentryWarningBanner() {
+  if (!sentryAlertActive && gameState.gameStatus !== "gameOver") {
+    return;
+  }
+
+  const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 8);
+  const boxW = 360;
+  const boxH = 26;
+  const boxX = (CANVAS_WIDTH - boxW) / 2;
+  const boxY = 50;
+
+  ctx.save();
+  ctx.fillStyle = gameState.gameStatus === "gameOver"
+    ? "rgba(65, 8, 18, 0.92)"
+    : `rgba(55, 10, 18, ${0.78 + pulse * 0.16})`;
+  drawRoundedRectPath(boxX, boxY, boxW, boxH, 4);
+  ctx.fill();
+
+  ctx.strokeStyle = gameState.gameStatus === "gameOver"
+    ? "#ff4d5a"
+    : `rgba(255, 80, 95, ${0.65 + pulse * 0.35})`;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.font = 'bold 12px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#ffdce0";
+  ctx.fillText(
+    gameState.gameStatus === "gameOver"
+      ? "HULL CRITICAL — GAME OVER (PRESS R TO RESET)"
+      : "WARNING: SENTRY DETECTION ZONE BREACHED!",
+    CANVAS_WIDTH / 2,
+    boxY + boxH / 2
+  );
+  ctx.restore();
+}
+
 function drawDepthVignette() {
   const vignette = ctx.createRadialGradient(
     CANVAS_WIDTH / 2,
@@ -1068,7 +1330,12 @@ function drawPlayer() {
   ctx.translate(x, y + bob);
 
   // Self-illuminating cyan aura so the explorer stays visible even in dark/changing lighting
-  const auraColor = spotlight.inBeam ? "rgba(255, 210, 100, 0.36)" : "rgba(0, 240, 255, 0.36)";
+  const auraColor =
+    player.hitFlashTimer > 0
+      ? "rgba(255, 65, 80, 0.55)"
+      : spotlight.inBeam
+        ? "rgba(255, 210, 100, 0.36)"
+        : "rgba(0, 240, 255, 0.36)";
   const aura = ctx.createRadialGradient(0, 0, 4, 0, 0, radius * 2.3);
   aura.addColorStop(0, auraColor);
   aura.addColorStop(0.6, "rgba(0, 229, 255, 0.14)");
@@ -1244,6 +1511,8 @@ function drawHUD() {
       } else {
         ctx.fillStyle = "#7bc8df";
       }
+    } else if (index === 5 && gameState.playerHealth <= 40) {
+      ctx.fillStyle = "#ff5c6c";
     } else {
       ctx.fillStyle = "#b8ecff";
     }
@@ -1273,12 +1542,17 @@ function drawHUD() {
   ctx.fillText(`INPUT: ${inputLabel}   |   ${posLabel}`, 20, CANVAS_HEIGHT - 21);
 
   ctx.textAlign = "right";
-  ctx.fillStyle = spotlight.inBeam ? "#ffb833" : "rgba(0, 229, 255, 0.78)";
-  ctx.fillText(
-    spotlight.inBeam ? "ALERT // IN SPOTLIGHT BEAM" : "SECTOR 01 // STEALTH SHADOW",
-    CANVAS_WIDTH - 20,
-    CANVAS_HEIGHT - 21
-  );
+  if (sentryAlertActive) {
+    ctx.fillStyle = "#ff5c6c";
+    ctx.fillText("WARNING // SENTRY ALERT", CANVAS_WIDTH - 20, CANVAS_HEIGHT - 21);
+  } else {
+    ctx.fillStyle = spotlight.inBeam ? "#ffb833" : "rgba(0, 229, 255, 0.78)";
+    ctx.fillText(
+      spotlight.inBeam ? "ALERT // IN SPOTLIGHT BEAM" : "SECTOR 01 // STEALTH SHADOW",
+      CANVAS_WIDTH - 20,
+      CANVAS_HEIGHT - 21
+    );
+  }
   ctx.textAlign = "left";
 }
 
@@ -1317,7 +1591,11 @@ function draw() {
   drawWaterParticles();
   drawDepthVignette();
   drawSpotlightSystem();
+  for (const sentry of SENTRIES) {
+    drawSentry(sentry);
+  }
   drawPlayer();
+  drawSentryWarningBanner();
   drawHUD();
 }
 
