@@ -18,7 +18,8 @@ const gameState = {
   score: 0,
   torque: 50,
   visibility: 100,
-  playerHealth: 100
+  playerHealth: 100,
+  checkpointsReached: 0
 };
 
 const TOTAL_LEVELS = 5;
@@ -129,6 +130,14 @@ const SAFE_CORRIDOR_SEGMENTS = [
   { x1: 590, y1: 293, x2: 590, y2: 446, requiredAlignments: 3 },
   { x1: 608, y1: 464, x2: 717, y2: 464, requiredAlignments: 3 }
 ];
+
+const CHECKPOINTS = [
+  { id: "CP-01", x: 330, y: 275, radius: 22 },
+  { id: "CP-02", x: 590, y: 414, radius: 22 },
+  { id: "CP-03", x: 790, y: 464, radius: 22 }
+];
+
+let checkpointFeedbackTimer = 0;
 
 const ENERGY_RECEIVER = {
   x: 735,
@@ -421,6 +430,11 @@ function resetPlayerStatus() {
 
   player.x = START_PAD.x;
   player.y = START_PAD.y;
+  if (!wasLevelComplete && gameState.gameStatus === "gameOver" && gameState.checkpointsReached > 0) {
+    const checkpoint = CHECKPOINTS[gameState.checkpointsReached - 1];
+    player.x = checkpoint.x;
+    player.y = checkpoint.y;
+  }
   player.facing = 1;
   player.isMoving = false;
   player.damageCooldown = 0;
@@ -436,6 +450,8 @@ function resetPlayerStatus() {
   clearKeys();
 
   if (wasLevelComplete) {
+    gameState.checkpointsReached = 0;
+    checkpointFeedbackTimer = 0;
     PRISMS[0].orientation = 1;
     PRISMS[1].orientation = 1;
     PRISMS[2].orientation = 2;
@@ -790,6 +806,20 @@ function updateTorqueSystem(deltaTime) {
 
 function updatePuzzleSystem(deltaTime) {
   puzzleState.nearbyPrism = findNearbyPrism();
+  checkpointFeedbackTimer = Math.max(0, checkpointFeedbackTimer - deltaTime);
+
+  const nextCheckpoint = CHECKPOINTS[gameState.checkpointsReached];
+  if (
+    nextCheckpoint &&
+    gameState.gameStatus !== "gameOver" &&
+    gameState.gameStatus !== "levelComplete" &&
+    Math.hypot(player.x - nextCheckpoint.x, player.y - nextCheckpoint.y) <=
+      nextCheckpoint.radius + player.radius
+  ) {
+    gameState.checkpointsReached += 1;
+    checkpointFeedbackTimer = 2.2;
+    gameState.score += 50;
+  }
 
   for (const prism of PRISMS) {
     if (prism.rotationTimer < 1) {
@@ -1801,7 +1831,30 @@ function drawSafeCorridor() {
     ctx.stroke();
   }
 
+  for (let index = 0; index < CHECKPOINTS.length; index += 1) {
+    const checkpoint = CHECKPOINTS[index];
+    const active = index < gameState.checkpointsReached;
+    const next = index === gameState.checkpointsReached;
+    const pulse = next ? 0.5 + 0.5 * Math.sin(ambientTime * 5) : 0;
+    ctx.fillStyle = active
+      ? "rgba(0, 255, 195, 0.24)"
+      : `rgba(255, 184, 51, ${0.1 + pulse * 0.08})`;
+    ctx.strokeStyle = active ? "#00ffc3" : (next ? "#ffca65" : "rgba(184, 236, 255, 0.42)");
+    ctx.lineWidth = active || next ? 2 : 1;
+    ctx.beginPath();
+    ctx.arc(checkpoint.x, checkpoint.y, checkpoint.radius + pulse * 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = active ? "#00ffc3" : "#d8f3ff";
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(active ? "ACTIVE" : checkpoint.id, checkpoint.x, checkpoint.y);
+  }
+
   ctx.setLineDash([]);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
   ctx.restore();
 }
 
@@ -1978,6 +2031,17 @@ function drawStatusBanner(text, y, bgColor, borderColor, textColor) {
 
 function drawAlertBanners() {
   let nextY = 50;
+
+  if (checkpointFeedbackTimer > 0) {
+    drawStatusBanner(
+      `CHECKPOINT ${gameState.checkpointsReached}/${CHECKPOINTS.length} ACTIVATED — RESPAWN POINT UPDATED`,
+      nextY,
+      "rgba(6, 46, 48, 0.9)",
+      "#00ffc3",
+      "#c8fff2"
+    );
+    nextY += 32;
+  }
 
   if (gameState.gameStatus === "campaignComplete") {
     drawStatusBanner(
@@ -2448,6 +2512,8 @@ function drawHUD() {
   const inputLabel = activeDirs.length > 0 ? activeDirs.join(" + ") : "IDLE";
   const posLabel = `POS: ${Math.round(player.x)}, ${Math.round(player.y)}`;
   ctx.fillText(`INPUT: ${inputLabel}   |   ${posLabel}`, 20, CANVAS_HEIGHT - 21);
+  ctx.fillStyle = gameState.checkpointsReached === CHECKPOINTS.length ? "#00ffc3" : "#ffca65";
+  ctx.fillText(`CHECKPOINTS: ${gameState.checkpointsReached}/${CHECKPOINTS.length}`, 365, CANVAS_HEIGHT - 21);
 
   ctx.textAlign = "right";
   if (sentryAlertActive) {
