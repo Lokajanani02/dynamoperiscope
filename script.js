@@ -45,6 +45,19 @@ const player = {
 // Starting pad marker near the turbine chamber entrance
 const START_PAD = { x: 88, y: 280, radius: 24 };
 
+// Rotating periscope spotlight & restricted visibility state (Phase 5)
+const spotlight = {
+  x: CANVAS_WIDTH / 2,
+  y: CANVAS_HEIGHT / 2,
+  angle: 0,                  // current sweep angle in radians
+  speed: 0.65,               // radians per second
+  halfAngle: Math.PI / 7,    // ~25.7 deg half-width (~51.4 deg total cone)
+  softEdge: 0.08,            // penumbra transition width in radians
+  range: 540,                // reaches every corner from center
+  inBeam: false,
+  currentVisibility: gameState.visibility
+};
+
 // 3. FACILITY ENVIRONMENT DATA (Single-Screen 900x550 Layout)
 const TURBINES = [
   { x: 205, y: 195, radius: 56, speed: 0.95, direction: 1, label: "TURBINE A-01" },
@@ -308,8 +321,49 @@ function update(deltaTime) {
     }
   }
 
+  // Update rotating spotlight angle and responsive visibility indicator
+  spotlight.angle = (spotlight.angle + spotlight.speed * deltaTime) % (Math.PI * 2);
+  updateSpotlightVisibility(deltaTime);
+
   // Future level-specific update hooks branch here using:
   // gameState.gameStatus and gameState.currentLevel (1..TOTAL_LEVELS)
+}
+
+function updateSpotlightVisibility(deltaTime) {
+  const dx = player.x - spotlight.x;
+  const dy = player.y - spotlight.y;
+  const dist = Math.hypot(dx, dy);
+
+  const angleToPlayer = Math.atan2(dy, dx);
+  const rawDiff = angleToPlayer - spotlight.angle;
+  const absAngleDiff = Math.abs(Math.atan2(Math.sin(rawDiff), Math.cos(rawDiff)));
+
+  let targetVisibility = 20;
+  spotlight.inBeam = false;
+
+  if (dist < 16) {
+    // Directly at the central scanner emitter
+    targetVisibility = 95;
+    spotlight.inBeam = true;
+  } else if (dist <= spotlight.range) {
+    if (absAngleDiff <= spotlight.halfAngle) {
+      // Directly inside illuminated cone: higher near beam center & closer range
+      const centerFactor = 1 - absAngleDiff / spotlight.halfAngle;
+      const distFactor = 1 - (dist / spotlight.range) * 0.25;
+      targetVisibility = 75 + 25 * centerFactor * distFactor;
+      spotlight.inBeam = true;
+    } else if (absAngleDiff <= spotlight.halfAngle + spotlight.softEdge) {
+      // In soft penumbra edge of the spotlight
+      const edgeT = 1 - (absAngleDiff - spotlight.halfAngle) / spotlight.softEdge;
+      targetVisibility = 20 + 50 * edgeT;
+      spotlight.inBeam = edgeT > 0.4;
+    }
+  }
+
+  // Smooth transition so the HUD visibility indicator responds naturally
+  const blend = Math.min(1, deltaTime * 7);
+  spotlight.currentVisibility += (targetVisibility - spotlight.currentVisibility) * blend;
+  gameState.visibility = Math.round(spotlight.currentVisibility);
 }
 
 // 6. REUSABLE ENVIRONMENT DRAWING FUNCTIONS
@@ -876,6 +930,77 @@ function drawWaterParticles() {
   }
 }
 
+function traceSpotlightCone(halfAngle) {
+  const { x, y, angle, range } = spotlight;
+  ctx.moveTo(x, y);
+  ctx.arc(x, y, range, angle - halfAngle, angle + halfAngle);
+  ctx.closePath();
+}
+
+function drawSpotlightSystem() {
+  const { x, y, angle, halfAngle, softEdge, range } = spotlight;
+  const playHeight = CANVAS_HEIGHT - 84;
+
+  ctx.save();
+
+  // Clip spotlight effects strictly inside the playable turbine chamber (between HUD bars)
+  ctx.beginPath();
+  ctx.rect(0, 42, CANVAS_WIDTH, playHeight);
+  ctx.clip();
+
+  // 1. Darken surroundings outside the spotlight using two soft-stepped even-odd fills
+  ctx.fillStyle = "rgba(1, 7, 16, 0.52)";
+  ctx.beginPath();
+  ctx.rect(0, 42, CANVAS_WIDTH, playHeight);
+  traceSpotlightCone(halfAngle + softEdge);
+  ctx.fill("evenodd");
+
+  ctx.fillStyle = "rgba(1, 7, 16, 0.36)";
+  ctx.beginPath();
+  ctx.rect(0, 42, CANVAS_WIDTH, playHeight);
+  traceSpotlightCone(halfAngle);
+  ctx.fill("evenodd");
+
+  // 2. Illuminate the interior of the spotlight cone
+  const beamGrad = ctx.createRadialGradient(x, y, 10, x, y, range);
+  beamGrad.addColorStop(0, "rgba(180, 252, 255, 0.30)");
+  beamGrad.addColorStop(0.45, "rgba(0, 229, 255, 0.14)");
+  beamGrad.addColorStop(1, "rgba(0, 229, 255, 0.02)");
+
+  ctx.fillStyle = beamGrad;
+  ctx.beginPath();
+  traceSpotlightCone(halfAngle);
+  ctx.fill();
+
+  // Subtle beam edge lines
+  ctx.strokeStyle = "rgba(140, 248, 255, 0.28)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + Math.cos(angle - halfAngle) * range, y + Math.sin(angle - halfAngle) * range);
+  ctx.moveTo(x, y);
+  ctx.lineTo(x + Math.cos(angle + halfAngle) * range, y + Math.sin(angle + halfAngle) * range);
+  ctx.stroke();
+
+  // Central rotating periscope scanner emitter hub
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  ctx.fillStyle = "rgba(10, 28, 46, 0.9)";
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.7)";
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(0, 0, 12, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = "#9ef8ff";
+  ctx.beginPath();
+  ctx.arc(5, 0, 3.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
 function drawDepthVignette() {
   const vignette = ctx.createRadialGradient(
     CANVAS_WIDTH / 2,
@@ -943,13 +1068,14 @@ function drawPlayer() {
   ctx.translate(x, y + bob);
 
   // Self-illuminating cyan aura so the explorer stays visible even in dark/changing lighting
-  const aura = ctx.createRadialGradient(0, 0, 4, 0, 0, radius * 2.2);
-  aura.addColorStop(0, "rgba(0, 240, 255, 0.34)");
-  aura.addColorStop(0.6, "rgba(0, 229, 255, 0.12)");
+  const auraColor = spotlight.inBeam ? "rgba(255, 210, 100, 0.36)" : "rgba(0, 240, 255, 0.36)";
+  const aura = ctx.createRadialGradient(0, 0, 4, 0, 0, radius * 2.3);
+  aura.addColorStop(0, auraColor);
+  aura.addColorStop(0.6, "rgba(0, 229, 255, 0.14)");
   aura.addColorStop(1, "rgba(0, 229, 255, 0)");
   ctx.fillStyle = aura;
   ctx.beginPath();
-  ctx.arc(0, 0, radius * 2.2, 0, Math.PI * 2);
+  ctx.arc(0, 0, radius * 2.3, 0, Math.PI * 2);
   ctx.fill();
 
   // Subtle floor shadow ring beneath explorer
@@ -1109,6 +1235,18 @@ function drawHUD() {
   const spacing = CANVAS_WIDTH / metrics.length;
   metrics.forEach((label, index) => {
     const textX = spacing * index + 18;
+    if (index === 4) {
+      // Color-code VISIBILITY indicator based on spotlight exposure
+      if (gameState.visibility >= 75) {
+        ctx.fillStyle = "#ffb833";
+      } else if (gameState.visibility >= 45) {
+        ctx.fillStyle = "#00e5ff";
+      } else {
+        ctx.fillStyle = "#7bc8df";
+      }
+    } else {
+      ctx.fillStyle = "#b8ecff";
+    }
     ctx.fillText(label, textX, 21);
   });
 
@@ -1135,8 +1273,12 @@ function drawHUD() {
   ctx.fillText(`INPUT: ${inputLabel}   |   ${posLabel}`, 20, CANVAS_HEIGHT - 21);
 
   ctx.textAlign = "right";
-  ctx.fillStyle = "rgba(0, 229, 255, 0.78)";
-  ctx.fillText("SECTOR 01 // TURBINE CHAMBER ACTIVE", CANVAS_WIDTH - 20, CANVAS_HEIGHT - 21);
+  ctx.fillStyle = spotlight.inBeam ? "#ffb833" : "rgba(0, 229, 255, 0.78)";
+  ctx.fillText(
+    spotlight.inBeam ? "ALERT // IN SPOTLIGHT BEAM" : "SECTOR 01 // STEALTH SHADOW",
+    CANVAS_WIDTH - 20,
+    CANVAS_HEIGHT - 21
+  );
   ctx.textAlign = "left";
 }
 
@@ -1174,6 +1316,7 @@ function draw() {
 
   drawWaterParticles();
   drawDepthVignette();
+  drawSpotlightSystem();
   drawPlayer();
   drawHUD();
 }
