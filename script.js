@@ -20,8 +20,60 @@ const gameState = {
   visibility: 100,
   playerHealth: 100,
   checkpointsReached: 0,
-  pressure: 24
+  pressure: 24,
+  gateStatusMessage: null,
+  gateStatusTimer: 0
 };
+// 2A. PHASE 13: HYDRAULIC GATES
+// Each gate blocks/unblocks a corridor, requires safe pressure, and animates open/close
+const HYDRAULIC_GATES = [
+  {
+    id: "GATE-01",
+    x: 355, y: 275, w: 18, h: 78, // vertical gate in central corridor
+    orientation: "vertical",
+    state: "closed", // "closed", "opening", "open", "closing", "locked", "pressureUnsafe"
+    anim: 0, // 0 = closed, 1 = open
+    pressureMin: 18,
+    pressureMax: 60,
+    blocksWallIndex: null,
+    requiresPower: false,
+    statusMsg: "",
+    statusLight: 0 // 0=red, 1=yellow, 2=green
+  },
+  {
+    id: "GATE-02",
+    x: 515, y: 374, w: 18, h: 78, // vertical gate in lower corridor
+    orientation: "vertical",
+    state: "closed",
+    anim: 0,
+    pressureMin: 18,
+    pressureMax: 45, // only opens at low pressure
+    blocksWallIndex: 7,
+    requiresPower: true,
+    statusMsg: "",
+    statusLight: 0
+  }
+];
+
+let gateNearbyIndex = null;
+let nearbyPowerNodeIndex = null;
+let nearbyInteraction = null;
+
+const POWER_NODE_INTERACT_RADIUS = 44;
+const POWER_NODES = [
+  { id: "PWR-01", x: 205, y: 275, active: false, pulse: 0, activation: 0 },
+  { id: "PWR-02", x: 430, y: 345, active: false, pulse: 0, activation: 0 },
+  { id: "PWR-03", x: 470, y: 420, active: false, pulse: 0, activation: 0 }
+];
+
+const powerSystem = {
+  circuitConnected: false,
+  feedbackMessage: null,
+  feedbackQueue: [],
+  feedbackTimer: 0,
+  pulseTime: 0
+};
+
 
 const TOTAL_LEVELS = 5;
 
@@ -378,11 +430,11 @@ window.addEventListener(
       return;
     }
 
-    // Rotate nearest prism by 90 degrees on single E press (no auto-repeat while held)
+    // E key: Try gate first if near, else prism
     if (event.key === "e" || event.key === "E" || event.code === "KeyE") {
       if (!event.repeat && !keys.eHeld && gameState.gameStatus !== "gameOver") {
         keys.eHeld = true;
-        tryRotateNearbyPrism();
+        tryInteractWithNearest();
       }
       return;
     }
@@ -398,6 +450,380 @@ window.addEventListener(
   },
   { passive: false }
 );
+// --- PHASE 13: HYDRAULIC GATE SYSTEM ---
+function findNearestInteraction() {
+  let nearest = null;
+  let nearestDistance = Infinity;
+
+  for (let index = 0; index < POWER_NODES.length; index += 1) {
+    const node = POWER_NODES[index];
+    const distance = Math.hypot(player.x - node.x, player.y - node.y);
+    if (distance <= POWER_NODE_INTERACT_RADIUS && distance < nearestDistance) {
+      nearest = { type: "power", index };
+      nearestDistance = distance;
+    }
+  }
+
+  for (let index = 0; index < HYDRAULIC_GATES.length; index += 1) {
+    const gate = HYDRAULIC_GATES[index];
+    const distance = Math.hypot(player.x - (gate.x + gate.w / 2), player.y - (gate.y + gate.h / 2));
+    if (distance <= 38 && distance < nearestDistance) {
+      nearest = { type: "gate", index };
+      nearestDistance = distance;
+    }
+  }
+
+  for (let index = 0; index < PRISMS.length; index += 1) {
+    const prism = PRISMS[index];
+    const distance = Math.hypot(player.x - prism.x, player.y - prism.y);
+    if (distance <= PRISM_INTERACT_RADIUS && distance < nearestDistance) {
+      nearest = { type: "prism", index };
+      nearestDistance = distance;
+    }
+  }
+
+  return nearest;
+}
+
+function setPowerFeedback(messages) {
+  powerSystem.feedbackQueue = [...messages];
+  powerSystem.feedbackMessage = powerSystem.feedbackQueue.shift() || null;
+  powerSystem.feedbackTimer = 0.9;
+}
+
+function tryActivateNearbyPowerNode() {
+  if (nearbyPowerNodeIndex === null) return;
+  const index = nearbyPowerNodeIndex;
+  const node = POWER_NODES[index];
+
+  if (node.active) {
+    for (let downstream = index; downstream < POWER_NODES.length; downstream += 1) {
+      POWER_NODES[downstream].active = false;
+      POWER_NODES[downstream].activation = 0;
+    }
+    powerSystem.circuitConnected = false;
+    setPowerFeedback(["POWER NODE INACTIVE", "CIRCUIT INCOMPLETE"]);
+    return;
+  }
+
+  const nextIndex = POWER_NODES.findIndex((powerNode) => !powerNode.active);
+  if (index !== nextIndex) {
+    setPowerFeedback(["CIRCUIT INCOMPLETE"]);
+    return;
+  }
+
+  node.active = true;
+  node.activation = 1;
+  powerSystem.circuitConnected = POWER_NODES.every((powerNode) => powerNode.active);
+  setPowerFeedback(
+    powerSystem.circuitConnected
+      ? ["POWER NODE ACTIVATED", "CIRCUIT CONNECTED", "POWER RESTORED", "ACCESS UNLOCKED"]
+      : ["POWER NODE ACTIVATED"]
+  );
+}
+
+function tryInteractWithNearest() {
+  if (!nearbyInteraction) return;
+  if (nearbyInteraction.type === "power") {
+    tryActivateNearbyPowerNode();
+  } else if (nearbyInteraction.type === "gate") {
+    tryActivateNearbyGate();
+  } else if (nearbyInteraction.type === "prism") {
+    tryRotateNearbyPrism();
+  }
+}
+
+function updatePowerCircuit(deltaTime) {
+  powerSystem.pulseTime += deltaTime;
+  for (const node of POWER_NODES) {
+    node.pulse += deltaTime;
+    node.activation = Math.max(0, node.activation - deltaTime * 1.8);
+  }
+
+  if (powerSystem.feedbackTimer > 0) {
+    powerSystem.feedbackTimer -= deltaTime;
+    if (powerSystem.feedbackTimer <= 0) {
+      powerSystem.feedbackMessage = powerSystem.feedbackQueue.shift() || null;
+      powerSystem.feedbackTimer = powerSystem.feedbackMessage ? 0.9 : 0;
+    }
+  }
+}
+
+function findNearbyGate() {
+  for (let i = 0; i < HYDRAULIC_GATES.length; ++i) {
+    const g = HYDRAULIC_GATES[i];
+    // Use center of gate for proximity
+    const gx = g.x + g.w / 2;
+    const gy = g.y + g.h / 2;
+    if (Math.hypot(player.x - gx, player.y - gy) < 38) {
+      return i;
+    }
+  }
+  return null;
+}
+
+function tryActivateNearbyGate() {
+  if (gateNearbyIndex === null) return;
+  const gate = HYDRAULIC_GATES[gateNearbyIndex];
+  // Only allow interaction if not animating
+  if (gate.state === "opening" || gate.state === "closing") return;
+  if (gate.state !== "open" && gate.requiresPower && !powerSystem.circuitConnected) {
+    gate.statusMsg = "GATE LOCKED";
+    gate.statusLight = 0;
+    gameState.gateStatusMessage = `${gate.id}: GATE LOCKED`;
+    gameState.gateStatusTimer = 2.2;
+    setPowerFeedback(["GATE LOCKED"]);
+    return;
+  }
+  // Pressure check
+  const p = pressureSystem.currentPressure;
+  if (p < gate.pressureMin || p > gate.pressureMax) {
+    gate.state = "pressureUnsafe";
+    gate.statusMsg = "PRESSURE UNSAFE";
+    gate.statusLight = 1;
+    gameState.gateStatusMessage = `${gate.id}: PRESSURE UNSAFE`;
+    gameState.gateStatusTimer = 2.2;
+    return;
+  }
+  // Toggle open/close
+  if (gate.state === "closed" || gate.state === "locked" || gate.state === "pressureUnsafe") {
+    gate.state = "opening";
+    gate.statusMsg = "GATE OPENING";
+    gate.statusLight = 2;
+    gameState.gateStatusMessage = `${gate.id}: GATE OPENING`;
+    gameState.gateStatusTimer = 1.5;
+  } else if (gate.state === "open") {
+    gate.state = "closing";
+    gate.statusMsg = "GATE CLOSING";
+    gate.statusLight = 1;
+    gameState.gateStatusMessage = `${gate.id}: GATE CLOSING`;
+    gameState.gateStatusTimer = 1.5;
+  }
+}
+
+function updateHydraulicGates(deltaTime) {
+  for (let i = 0; i < HYDRAULIC_GATES.length; ++i) {
+    const gate = HYDRAULIC_GATES[i];
+    // Animate open/close
+    if (gate.state === "opening") {
+      gate.anim += deltaTime * 1.7;
+      if (gate.anim >= 1) {
+        gate.anim = 1;
+        gate.state = "open";
+        gate.statusMsg = "GATE OPEN";
+        gate.statusLight = 2;
+        gameState.gateStatusMessage = `${gate.id}: GATE OPEN`;
+        gameState.gateStatusTimer = 1.5;
+        // Remove wall to open corridor
+        if (gate.blocksWallIndex !== undefined && CORRIDOR_WALLS[gate.blocksWallIndex]) {
+          CORRIDOR_WALLS[gate.blocksWallIndex].hidden = true;
+        }
+      }
+    } else if (gate.state === "closing") {
+      gate.anim -= deltaTime * 1.7;
+      if (gate.anim <= 0) {
+        gate.anim = 0;
+        gate.state = "closed";
+        gate.statusMsg = "GATE CLOSED";
+        gate.statusLight = 0;
+        gameState.gateStatusMessage = `${gate.id}: GATE CLOSED`;
+        gameState.gateStatusTimer = 1.5;
+        // Restore wall to block corridor
+        if (gate.blocksWallIndex !== undefined && CORRIDOR_WALLS[gate.blocksWallIndex]) {
+          CORRIDOR_WALLS[gate.blocksWallIndex].hidden = false;
+        }
+      }
+    } else if (gate.state === "pressureUnsafe") {
+      // Auto-clear warning after a moment
+      gate.statusLight = 1;
+      gate.statusMsg = "PRESSURE UNSAFE";
+    } else if (gate.state === "open") {
+      gate.statusMsg = "GATE OPEN";
+      gate.statusLight = 2;
+    } else if (gate.state === "closed") {
+      gate.statusMsg = "GATE CLOSED";
+      gate.statusLight = 0;
+    }
+  }
+  // Gate status HUD timer
+  if (gameState.gateStatusTimer > 0) {
+    gameState.gateStatusTimer -= deltaTime;
+    if (gameState.gateStatusTimer <= 0) {
+      gameState.gateStatusMessage = null;
+    }
+  }
+}
+
+function drawHydraulicGates() {
+  for (let i = 0; i < HYDRAULIC_GATES.length; ++i) {
+    const gate = HYDRAULIC_GATES[i];
+    // Animate gate panel slide (vertical gates slide up)
+    ctx.save();
+    ctx.translate(gate.x, gate.y);
+    // Gate housing
+    ctx.fillStyle = "#1a2735";
+    ctx.fillRect(0, 0, gate.w, gate.h);
+    // Gate panel
+    let panelY = 0;
+    if (gate.orientation === "vertical") {
+      panelY = -gate.anim * (gate.h + player.radius + 4);
+    }
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, gate.w, gate.h);
+    ctx.clip();
+    ctx.translate(0, panelY);
+    ctx.fillStyle = gate.statusLight === 2 ? "#00ffc3" : gate.statusLight === 1 ? "#ffb833" : "#ff4d4d";
+    ctx.strokeStyle = "#0e1a26";
+    ctx.lineWidth = 2;
+    ctx.fillRect(0, 0, gate.w, gate.h - 4);
+    ctx.strokeRect(0, 0, gate.w, gate.h - 4);
+    // Animated water flow effect when opening
+    if (gate.anim > 0.05) {
+      for (let j = 0; j < 3; ++j) {
+        ctx.globalAlpha = 0.18 + 0.12 * Math.sin(ambientTime * 2 + j);
+        ctx.fillStyle = "#00e5ff";
+        ctx.beginPath();
+        ctx.ellipse(gate.w / 2, gate.h - 12 + Math.sin(ambientTime * 2.5 + j) * 3, 6, 3, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.restore();
+    // Status light
+    ctx.beginPath();
+    ctx.arc(gate.w / 2, gate.h + 7, 6, 0, Math.PI * 2);
+    ctx.fillStyle = gate.statusLight === 2 ? "#00ffc3" : gate.statusLight === 1 ? "#ffb833" : "#ff4d4d";
+    ctx.fill();
+    ctx.strokeStyle = "#0e1a26";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    // Gate ID
+    ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#b8ecff";
+    ctx.fillText(gate.id, gate.w / 2, gate.h + 22);
+    // [E] prompt if nearby
+    if (gateNearbyIndex === i) {
+      ctx.font = 'bold 10px Consolas, "Courier New", monospace';
+      ctx.fillStyle = "#fffbe0";
+      ctx.fillText("[E] ACTIVATE", gate.w / 2, -16);
+    }
+    ctx.restore();
+  }
+}
+
+function drawPowerCircuit() {
+  ctx.save();
+  ctx.lineCap = "round";
+
+  for (let index = 0; index < POWER_NODES.length - 1; index += 1) {
+    const from = POWER_NODES[index];
+    const to = POWER_NODES[index + 1];
+    const active = from.active && to.active;
+
+    ctx.strokeStyle = active ? "rgba(0, 245, 255, 0.24)" : "rgba(112, 153, 177, 0.12)";
+    ctx.lineWidth = active ? 9 : 6;
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+
+    ctx.setLineDash(active ? [8, 8] : [3, 9]);
+    ctx.lineDashOffset = active ? -powerSystem.pulseTime * 28 : 0;
+    ctx.strokeStyle = active ? "#78f6ff" : "rgba(139, 173, 193, 0.55)";
+    ctx.lineWidth = active ? 2.2 : 1.4;
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x, to.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    if (active) {
+      const pulse = (powerSystem.pulseTime * 0.42 + index * 0.35) % 1;
+      const pulseX = from.x + (to.x - from.x) * pulse;
+      const pulseY = from.y + (to.y - from.y) * pulse;
+      ctx.fillStyle = "#d8ffff";
+      ctx.beginPath();
+      ctx.arc(pulseX, pulseY, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  for (let index = 0; index < POWER_NODES.length; index += 1) {
+    const node = POWER_NODES[index];
+    const nearby = nearbyPowerNodeIndex === index;
+    const pulse = 0.5 + 0.5 * Math.sin(powerSystem.pulseTime * 5 + index);
+    const color = node.active ? "#00f5ff" : "#8ba5b6";
+
+    ctx.fillStyle = node.active
+      ? `rgba(0, 229, 255, ${0.12 + pulse * 0.12})`
+      : "rgba(112, 153, 177, 0.08)";
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, 22 + (node.active ? pulse * 3 : 0), 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#102637";
+    ctx.strokeStyle = color;
+    ctx.lineWidth = nearby ? 2.2 : 1.5;
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = node.active ? "#c9ffff" : "#516b7e";
+    ctx.beginPath();
+    ctx.arc(node.x, node.y, 5 + node.activation * 3, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = node.active ? "#a8fbff" : "#c4d8e2";
+    ctx.fillText(node.id, node.x, node.y + 27);
+    ctx.fillStyle = node.active ? "#7dffe7" : "#ffca65";
+    ctx.fillText(node.active ? "POWER NODE ACTIVE" : "POWER NODE INACTIVE", node.x, node.y + 37);
+
+    if (nearby) {
+      ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+      ctx.fillStyle = "#efffff";
+      ctx.fillText(node.active ? "[E] DEACTIVATE" : "[E] ACTIVATE", node.x, node.y - 20);
+    }
+  }
+
+  ctx.textAlign = "left";
+  ctx.restore();
+}
+
+function drawPowerFeedback() {
+  if (!powerSystem.feedbackMessage) return;
+  const isFailure = powerSystem.feedbackMessage === "CIRCUIT INCOMPLETE" ||
+    powerSystem.feedbackMessage === "GATE LOCKED";
+  drawStatusBanner(
+    powerSystem.feedbackMessage,
+    116,
+    isFailure ? "rgba(54, 29, 12, 0.92)" : "rgba(6, 46, 48, 0.92)",
+    isFailure ? "#ffb833" : "#00e5ff",
+    isFailure ? "#ffebc5" : "#d6ffff"
+  );
+}
+
+function drawPowerStatusIndicator() {
+  const activeCount = POWER_NODES.filter((node) => node.active).length;
+  const label = powerSystem.circuitConnected ? "POWER: ONLINE" : `POWER: ${activeCount}/3`;
+  ctx.save();
+  ctx.fillStyle = "rgba(3, 14, 28, 0.9)";
+  drawRoundedRectPath(752, 51, 132, 23, 4);
+  ctx.fill();
+  ctx.strokeStyle = powerSystem.circuitConnected ? "#00e5ff" : "rgba(139, 173, 193, 0.7)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.font = 'bold 10px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = powerSystem.circuitConnected ? "#b8ffff" : "#b7cbd5";
+  ctx.fillText(label, 818, 62.5);
+  ctx.restore();
+}
 
 window.addEventListener("keyup", (event) => {
   if (event.key === "e" || event.key === "E" || event.code === "KeyE") {
@@ -438,6 +864,7 @@ window.addEventListener("pointerdown", () => {
 // Collision helper: checks circle against facility corridor walls
 function isCollidingWithWalls(cx, cy, radius) {
   for (const wall of CORRIDOR_WALLS) {
+    if (wall.hidden) continue;
     const closestX = Math.max(wall.x, Math.min(cx, wall.x + wall.w));
     const closestY = Math.max(wall.y, Math.min(cy, wall.y + wall.h));
     const dx = cx - closestX;
@@ -445,6 +872,18 @@ function isCollidingWithWalls(cx, cy, radius) {
     if (dx * dx + dy * dy < radius * radius) {
       return true;
     }
+  }
+
+  for (const gate of HYDRAULIC_GATES) {
+    const panelTop = gate.y - gate.anim * (gate.h + player.radius + 4);
+    const panelBottom = Math.min(gate.y + gate.h, panelTop + gate.h - 4);
+    const visibleTop = Math.max(gate.y, panelTop);
+    if (panelBottom <= visibleTop) continue;
+    const closestX = Math.max(gate.x, Math.min(cx, gate.x + gate.w));
+    const closestY = Math.max(visibleTop, Math.min(cy, panelBottom));
+    const dx = cx - closestX;
+    const dy = cy - closestY;
+    if (dx * dx + dy * dy < radius * radius) return true;
   }
   return false;
 }
@@ -470,6 +909,23 @@ function resetPlayerStatus() {
   pressureSystem.targetPressure = 24;
   pressureSystem.movementResistance = 0;
   pressureSystem.activeZone = null;
+  for (const node of POWER_NODES) {
+    node.active = false;
+    node.activation = 0;
+  }
+  powerSystem.circuitConnected = false;
+  powerSystem.feedbackMessage = null;
+  powerSystem.feedbackQueue = [];
+  powerSystem.feedbackTimer = 0;
+  for (const wall of CORRIDOR_WALLS) wall.hidden = false;
+  for (const gate of HYDRAULIC_GATES) {
+    gate.state = "closed";
+    gate.anim = 0;
+    gate.statusMsg = "GATE CLOSED";
+    gate.statusLight = 0;
+  }
+  gameState.gateStatusMessage = null;
+  gameState.gateStatusTimer = 0;
   gameState.gameStatus = "ready";
   torqueSystem.currentTorque = torqueSystem.baseTorque;
   torqueSystem.phase = "normal";
@@ -697,6 +1153,8 @@ function update(deltaTime) {
   // Update backspin torque & periodic turbine surges
   updateTorqueSystem(deltaTime);
   updatePressureSystem(deltaTime);
+  updatePowerCircuit(deltaTime);
+  updateHydraulicGates(deltaTime);
 
   // Update ONLY the player's position from the centralized keys object + mild surge current
   let moveX = 0;
@@ -775,6 +1233,13 @@ function update(deltaTime) {
   // Update prism interaction proximity, receiver glow, and exit gate activation
   updatePuzzleSystem(deltaTime);
 
+  // Share the E interaction across nearby nodes, gates, and prisms.
+  nearbyInteraction = findNearestInteraction();
+  gateNearbyIndex = nearbyInteraction?.type === "gate" ? nearbyInteraction.index : null;
+  nearbyPowerNodeIndex = nearbyInteraction?.type === "power" ? nearbyInteraction.index : null;
+  puzzleState.nearbyPrism = nearbyInteraction?.type === "prism"
+    ? PRISMS[nearbyInteraction.index]
+    : null;
   // Future level-specific update hooks branch here using:
   // gameState.gameStatus and gameState.currentLevel (1..TOTAL_LEVELS)
 }
@@ -2695,7 +3160,8 @@ function draw() {
   drawPipeNetwork();
   for (const platform of METAL_PLATFORMS) drawMetalPlatform(platform);
   drawStartingPad();
-  for (const wall of CORRIDOR_WALLS) drawCorridorWall(wall);
+  for (const wall of CORRIDOR_WALLS) if (!wall.hidden) drawCorridorWall(wall);
+  drawHydraulicGates();
   for (const chamber of PRESSURE_CHAMBERS) drawPressureChamber(chamber);
   for (const coil of ELECTRICAL_COILS) drawElectricalCoil(coil);
   for (const turbine of TURBINES) drawHydroTurbine(turbine);
@@ -2708,6 +3174,7 @@ function draw() {
   drawSpotlightSystem();
   drawPressureZones();
   drawSafeCorridor();
+  drawPowerCircuit();
   drawExitGate();
   drawEnergyEmitter();
   drawEnergyReceiver();
@@ -2717,7 +3184,22 @@ function draw() {
   drawPlayer();
   drawPuzzleUI();
   drawAlertBanners();
+  drawGateStatusBanner();
+  drawPowerFeedback();
   drawHUD();
+  drawPowerStatusIndicator();
+}
+// Draw gate status banner and HUD integration
+function drawGateStatusBanner() {
+  if (gameState.gateStatusMessage) {
+    drawStatusBanner(
+      gameState.gateStatusMessage,
+      84,
+      "rgba(6, 46, 48, 0.92)",
+      "#00ffc3",
+      "#c8fff2"
+    );
+  }
 }
 
 // 7. CONTINUOUS GAME LOOP
