@@ -1,0 +1,1198 @@
+/* ==========================================================================
+   DYNAMIC PERISCOPE — Phase 2: Hydroelectric Turbine Environment
+   Pure Vanilla JavaScript + HTML5 Canvas (900 x 550)
+   ========================================================================== */
+
+// 1. CANVAS INITIALIZATION
+const canvas = document.getElementById("gameCanvas");
+const ctx = canvas.getContext("2d");
+
+const CANVAS_WIDTH = canvas.width;   // 900
+const CANVAS_HEIGHT = canvas.height; // 550
+
+// 2. CENTRALIZED GAME STATE
+// Preserved for 5-level progression and future stealth/puzzle mechanics.
+const gameState = {
+  currentLevel: 1,
+  gameStatus: "ready", // e.g., "ready", "playing", "paused", "levelComplete", "gameOver"
+  score: 0,
+  torque: 50,
+  visibility: 100,
+  playerHealth: 100
+};
+
+const TOTAL_LEVELS = 5;
+
+// Playable boundary inside top HUD (42px) and bottom status bar (42px)
+const PLAY_BOUNDS = {
+  left: 20,
+  right: CANVAS_WIDTH - 20,
+  top: 54,
+  bottom: CANVAS_HEIGHT - 54
+};
+
+// Player character (futuristic underwater explorer)
+const player = {
+  x: 88,
+  y: 280,
+  radius: 15,     // collision radius for corridor navigation
+  speed: 225,     // pixels per second
+  facing: 1,      // 1 = facing right, -1 = facing left
+  isMoving: false,
+  strideTime: 0
+};
+
+// Starting pad marker near the turbine chamber entrance
+const START_PAD = { x: 88, y: 280, radius: 24 };
+
+// 3. FACILITY ENVIRONMENT DATA (Single-Screen 900x550 Layout)
+const TURBINES = [
+  { x: 205, y: 195, radius: 56, speed: 0.95, direction: 1, label: "TURBINE A-01" },
+  { x: 695, y: 345, radius: 56, speed: 1.15, direction: -1, label: "TURBINE B-02" }
+];
+
+const PRESSURE_CHAMBERS = [
+  { x: 48, y: 376, w: 94, h: 120, label: "PC-01", phase: 0.4 },
+  { x: 758, y: 54, w: 94, h: 120, label: "PC-02", phase: 2.1 }
+];
+
+const ELECTRICAL_COILS = [
+  { x: 390, y: 58, w: 34, h: 72, phase: 0.0 },
+  { x: 476, y: 420, w: 34, h: 72, phase: 1.7 }
+];
+
+const METAL_PLATFORMS = [
+  { x: 365, y: 236, w: 170, h: 78 },
+  { x: 145, y: 58, w: 120, h: 48 },
+  { x: 635, y: 438, w: 120, h: 52 }
+];
+
+// Solid obstacles & bulkheads forming navigable stealth corridors
+const CORRIDOR_WALLS = [
+  // Left & Right Turbine Armored Housings
+  { x: 149, y: 139, w: 112, h: 112, style: "housing" },
+  { x: 639, y: 289, w: 112, h: 112, style: "housing" },
+  // Anchored Pressure Chambers
+  { x: 48, y: 376, w: 94, h: 120, style: "chamber" },
+  { x: 758, y: 54, w: 94, h: 120, style: "chamber" },
+  // Electrical Inductor Coils
+  { x: 390, y: 58, w: 34, h: 72, style: "coil" },
+  { x: 476, y: 420, w: 34, h: 72, style: "coil" },
+  // Bulkhead Dividers & Cover Pillars
+  { x: 355, y: 54, w: 30, h: 122, style: "bulkhead" },
+  { x: 515, y: 374, w: 30, h: 122, style: "bulkhead" },
+  { x: 294, y: 326, w: 44, h: 86, style: "pillar" },
+  { x: 562, y: 138, w: 44, h: 86, style: "pillar" }
+];
+
+const PIPE_NETWORKS = [
+  // Upper coolant conduit feeding left turbine and right chamber
+  {
+    radius: 9,
+    points: [
+      { x: 20, y: 78 },
+      { x: 175, y: 78 },
+      { x: 175, y: 142 }
+    ]
+  },
+  {
+    radius: 8,
+    points: [
+      { x: 385, y: 86 },
+      { x: 695, y: 86 },
+      { x: 695, y: 288 }
+    ]
+  },
+  // Lower discharge conduit linking lower pressure chamber and right turbine
+  {
+    radius: 9,
+    points: [
+      { x: 142, y: 454 },
+      { x: 472, y: 454 },
+      { x: 472, y: 484 },
+      { x: 695, y: 484 },
+      { x: 695, y: 400 }
+    ]
+  },
+  // Vertical power-coolant riser on left bulkhead
+  {
+    radius: 7,
+    points: [
+      { x: 72, y: 54 },
+      { x: 72, y: 376 }
+    ]
+  }
+];
+
+const WARNING_LIGHTS = [
+  { x: 149, y: 139, color: "#ff4d4d", phase: 0.0 },
+  { x: 261, y: 251, color: "#ffb833", phase: 1.4 },
+  { x: 639, y: 289, color: "#ffb833", phase: 0.8 },
+  { x: 751, y: 401, color: "#ff4d4d", phase: 2.3 },
+  { x: 370, y: 172, color: "#00e5ff", phase: 0.5 },
+  { x: 530, y: 378, color: "#00e5ff", phase: 1.9 }
+];
+
+const INDICATOR_PANELS = [
+  { x: 360, y: 66, w: 20, h: 48, phase: 0.2 },
+  { x: 520, y: 432, w: 20, h: 48, phase: 1.5 },
+  { x: 300, y: 342, w: 32, h: 20, phase: 2.4 },
+  { x: 568, y: 184, w: 32, h: 20, phase: 0.9 }
+];
+
+// Floating underwater particles (bubbles + glowing cyan plankton/motes)
+const waterParticles = Array.from({ length: 42 }, (_, index) => ({
+  x: (index * 67) % CANVAS_WIDTH,
+  y: 50 + ((index * 43) % (CANVAS_HEIGHT - 100)),
+  radius: index % 4 === 0 ? 2.6 : 1.1 + (index % 3) * 0.55,
+  speedY: 10 + (index % 5) * 5,
+  driftAmp: 6 + (index % 4) * 3,
+  driftFreq: 0.8 + (index % 3) * 0.4,
+  phase: index * 0.7,
+  isCyanMote: index % 3 === 0,
+  alpha: 0.16 + (index % 4) * 0.08
+}));
+
+let ambientTime = 0;
+
+// 4. KEYBOARD INPUT HANDLING (Arrow Keys + WASD)
+// Centralized keys object tracking pressed state for all movement keys
+const keys = {
+  ArrowUp: false,
+  ArrowDown: false,
+  ArrowLeft: false,
+  ArrowRight: false,
+  w: false,
+  a: false,
+  s: false,
+  d: false
+};
+
+const CODE_TO_KEY = {
+  ArrowUp: "ArrowUp",
+  ArrowDown: "ArrowDown",
+  ArrowLeft: "ArrowLeft",
+  ArrowRight: "ArrowRight",
+  KeyW: "w",
+  KeyA: "a",
+  KeyS: "s",
+  KeyD: "d"
+};
+
+function clearKeys() {
+  for (const key in keys) {
+    keys[key] = false;
+  }
+}
+
+function resolveMovementKey(event) {
+  if (CODE_TO_KEY[event.code]) {
+    return CODE_TO_KEY[event.code];
+  }
+  const normalized = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  return Object.prototype.hasOwnProperty.call(keys, normalized) ? normalized : null;
+}
+
+window.addEventListener(
+  "keydown",
+  (event) => {
+    const keyName = resolveMovementKey(event);
+    if (keyName) {
+      // Prevent arrow keys from scrolling the browser page
+      if (keyName.startsWith("Arrow")) {
+        event.preventDefault();
+      }
+      keys[keyName] = true;
+    }
+  },
+  { passive: false }
+);
+
+window.addEventListener("keyup", (event) => {
+  const keyName = resolveMovementKey(event);
+  if (keyName) {
+    keys[keyName] = false;
+  }
+});
+
+window.addEventListener("blur", clearKeys);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    clearKeys();
+  }
+});
+
+// Keep keyboard focus active without requiring repeated clicks on the canvas
+window.addEventListener("DOMContentLoaded", () => {
+  try {
+    window.focus();
+    canvas.focus({ preventScroll: true });
+  } catch (_) {
+    // Ignore focus errors in restricted environments
+  }
+});
+
+window.addEventListener("pointerdown", () => {
+  try {
+    window.focus();
+  } catch (_) {
+    // Ignore focus errors in restricted environments
+  }
+});
+
+// Collision helper: checks circle against facility corridor walls
+function isCollidingWithWalls(cx, cy, radius) {
+  for (const wall of CORRIDOR_WALLS) {
+    const closestX = Math.max(wall.x, Math.min(cx, wall.x + wall.w));
+    const closestY = Math.max(wall.y, Math.min(cy, wall.y + wall.h));
+    const dx = cx - closestX;
+    const dy = cy - closestY;
+    if (dx * dx + dy * dy < radius * radius) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// 5. UPDATE LOGIC (State & Movement)
+function update(deltaTime) {
+  ambientTime += deltaTime;
+
+  // Update floating water particles
+  for (const particle of waterParticles) {
+    particle.y -= particle.speedY * deltaTime;
+    if (particle.y < PLAY_BOUNDS.top - 8) {
+      particle.y = PLAY_BOUNDS.bottom + 8;
+    }
+  }
+
+  // Update ONLY the player's position from the centralized keys object
+  let moveX = 0;
+  let moveY = 0;
+
+  if (keys.ArrowLeft || keys.a) moveX -= 1;
+  if (keys.ArrowRight || keys.d) moveX += 1;
+  if (keys.ArrowUp || keys.w) moveY -= 1;
+  if (keys.ArrowDown || keys.s) moveY += 1;
+
+  player.isMoving = moveX !== 0 || moveY !== 0;
+
+  if (player.isMoving) {
+    if (moveX < 0) player.facing = -1;
+    if (moveX > 0) player.facing = 1;
+
+    if (moveX !== 0 && moveY !== 0) {
+      moveX *= Math.SQRT1_2;
+      moveY *= Math.SQRT1_2;
+    }
+
+    player.strideTime += deltaTime * 10;
+
+    const r = player.radius;
+
+    // Axis-separated movement keeps the player inside the canvas and slides smoothly along walls
+    const nextX = Math.max(
+      PLAY_BOUNDS.left + r,
+      Math.min(PLAY_BOUNDS.right - r, player.x + moveX * player.speed * deltaTime)
+    );
+    if (!isCollidingWithWalls(nextX, player.y, r)) {
+      player.x = nextX;
+    }
+
+    const nextY = Math.max(
+      PLAY_BOUNDS.top + r,
+      Math.min(PLAY_BOUNDS.bottom - r, player.y + moveY * player.speed * deltaTime)
+    );
+    if (!isCollidingWithWalls(player.x, nextY, r)) {
+      player.y = nextY;
+    }
+  }
+
+  // Future level-specific update hooks branch here using:
+  // gameState.gameStatus and gameState.currentLevel (1..TOTAL_LEVELS)
+}
+
+// 6. REUSABLE ENVIRONMENT DRAWING FUNCTIONS
+
+function drawUnderwaterBackdrop() {
+  // Deep abyssal blue water gradient
+  const bgGradient = ctx.createLinearGradient(0, 0, 0, CANVAS_HEIGHT);
+  bgGradient.addColorStop(0, "#041a31");
+  bgGradient.addColorStop(0.5, "#031225");
+  bgGradient.addColorStop(1, "#020a16");
+  ctx.fillStyle = bgGradient;
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  // Distant submerged hydro-dam arches & ribs for depth
+  ctx.fillStyle = "rgba(8, 28, 48, 0.55)";
+  for (let x = 70; x < CANVAS_WIDTH; x += 155) {
+    ctx.fillRect(x, 42, 24, CANVAS_HEIGHT - 84);
+  }
+
+  // Subtle recessed central mega-turbine silhouette behind the catwalk
+  drawBackgroundMegaTurbine(450, 275, 118);
+
+  // Diagonal volumetric cyan light shafts from upper intake sluices
+  const lightSources = [190, 450, 710];
+  for (let i = 0; i < lightSources.length; i++) {
+    const sx = lightSources[i];
+    const pulse = 0.055 + Math.sin(ambientTime * 1.1 + i * 1.4) * 0.018;
+    const beam = ctx.createLinearGradient(sx, 40, sx + 90, 430);
+    beam.addColorStop(0, `rgba(0, 229, 255, ${pulse + 0.06})`);
+    beam.addColorStop(1, "rgba(0, 229, 255, 0)");
+
+    ctx.fillStyle = beam;
+    ctx.beginPath();
+    ctx.moveTo(sx - 38, 42);
+    ctx.lineTo(sx + 38, 42);
+    ctx.lineTo(sx + 135, 480);
+    ctx.lineTo(sx - 5, 480);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  // Flowing cyan water current waves
+  ctx.lineWidth = 1.5;
+  for (let row = 0; row < 5; row++) {
+    const baseY = 115 + row * 82;
+    const waveAlpha = 0.07 + (row % 2) * 0.03;
+    ctx.strokeStyle = `rgba(0, 229, 255, ${waveAlpha})`;
+    ctx.beginPath();
+    for (let x = 20; x <= CANVAS_WIDTH - 20; x += 18) {
+      const yOffset = Math.sin(x * 0.018 + ambientTime * 1.6 + row) * 7;
+      if (x === 20) {
+        ctx.moveTo(x, baseY + yOffset);
+      } else {
+        ctx.lineTo(x, baseY + yOffset);
+      }
+    }
+    ctx.stroke();
+  }
+
+  // Subtle industrial blueprint floor grid
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.045)";
+  ctx.lineWidth = 1;
+  for (let x = 50; x < CANVAS_WIDTH; x += 50) {
+    ctx.beginPath();
+    ctx.moveTo(x, 42);
+    ctx.lineTo(x, CANVAS_HEIGHT - 42);
+    ctx.stroke();
+  }
+  for (let y = 92; y < CANVAS_HEIGHT - 42; y += 50) {
+    ctx.beginPath();
+    ctx.moveTo(20, y);
+    ctx.lineTo(CANVAS_WIDTH - 20, y);
+    ctx.stroke();
+  }
+}
+
+function drawBackgroundMegaTurbine(x, y, radius) {
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Dark pit shadow
+  const pitGrad = ctx.createRadialGradient(0, 0, radius * 0.2, 0, 0, radius + 24);
+  pitGrad.addColorStop(0, "rgba(0, 229, 255, 0.12)");
+  pitGrad.addColorStop(0.7, "rgba(6, 22, 40, 0.85)");
+  pitGrad.addColorStop(1, "rgba(2, 10, 22, 0)");
+  ctx.fillStyle = pitGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius + 24, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Outer recessed stator ring
+  ctx.strokeStyle = "rgba(70, 105, 130, 0.32)";
+  ctx.lineWidth = 10;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Slow background rotor blades
+  ctx.save();
+  ctx.rotate(ambientTime * 0.25);
+  ctx.fillStyle = "rgba(28, 48, 68, 0.52)";
+  for (let i = 0; i < 8; i++) {
+    ctx.rotate(Math.PI / 4);
+    ctx.beginPath();
+    ctx.moveTo(18, -8);
+    ctx.lineTo(radius - 10, -14);
+    ctx.lineTo(radius - 6, 10);
+    ctx.lineTo(18, 6);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Dim center hub
+  ctx.fillStyle = "rgba(18, 36, 54, 0.8)";
+  ctx.beginPath();
+  ctx.arc(0, 0, 26, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawPipe(pipe) {
+  const { points, radius } = pipe;
+  if (points.length < 2) return;
+
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // Dark outer casing shadow
+  ctx.strokeStyle = "#0a1622";
+  ctx.lineWidth = radius * 2 + 4;
+  ctx.beginPath();
+  ctx.moveTo(points[0].x, points[0].y);
+  for (let i = 1; i < points.length; i++) {
+    ctx.lineTo(points[i].x, points[i].y);
+  }
+  ctx.stroke();
+
+  // Metallic grey pipe body
+  ctx.strokeStyle = "#3a4f63";
+  ctx.lineWidth = radius * 2;
+  ctx.stroke();
+
+  // Specular metallic highlight ridge
+  ctx.strokeStyle = "#6c869e";
+  ctx.lineWidth = Math.max(2, radius * 0.55);
+  ctx.stroke();
+
+  // Subtle flowing cyan coolant core line
+  ctx.setLineDash([12, 16]);
+  ctx.lineDashOffset = -ambientTime * 32;
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.45)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Bolted flange collars at each bend/joint
+  for (const pt of points) {
+    ctx.fillStyle = "#52697d";
+    ctx.strokeStyle = "#172534";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, radius + 3, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function drawPipeNetwork() {
+  for (const pipe of PIPE_NETWORKS) {
+    drawPipe(pipe);
+  }
+}
+
+function drawMetalPlatform(platform) {
+  const { x, y, w, h } = platform;
+
+  // Drop shadow over water pit
+  ctx.fillStyle = "rgba(0, 6, 14, 0.55)";
+  ctx.fillRect(x + 4, y + 6, w, h);
+
+  // Metallic deck gradient
+  const deckGrad = ctx.createLinearGradient(x, y, x, y + h);
+  deckGrad.addColorStop(0, "#2c3d4f");
+  deckGrad.addColorStop(0.5, "#1f2e3d");
+  deckGrad.addColorStop(1, "#15212e");
+  ctx.fillStyle = deckGrad;
+  ctx.fillRect(x, y, w, h);
+
+  // Grated walkway slots
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.14)";
+  ctx.lineWidth = 1;
+  for (let gx = x + 10; gx < x + w - 6; gx += 12) {
+    ctx.beginPath();
+    ctx.moveTo(gx, y + 6);
+    ctx.lineTo(gx, y + h - 6);
+    ctx.stroke();
+  }
+
+  // Cyan guide rails along platform perimeter
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.48)";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(x, y, w, h);
+
+  // Corner anchor bolts
+  const bolts = [
+    [x + 6, y + 6],
+    [x + w - 6, y + 6],
+    [x + 6, y + h - 6],
+    [x + w - 6, y + h - 6]
+  ];
+  ctx.fillStyle = "#6e88a0";
+  for (const [bx, by] of bolts) {
+    ctx.beginPath();
+    ctx.arc(bx, by, 2.2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawHydroTurbine(turbine) {
+  const { x, y, radius, speed, direction, label } = turbine;
+  const angle = ambientTime * speed * direction;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  // Glowing cyan water discharge halo around turbine housing
+  const waterGlow = ctx.createRadialGradient(0, 0, radius * 0.4, 0, 0, radius + 30);
+  waterGlow.addColorStop(0, "rgba(0, 229, 255, 0.28)");
+  waterGlow.addColorStop(0.7, "rgba(0, 175, 220, 0.12)");
+  waterGlow.addColorStop(1, "rgba(0, 229, 255, 0)");
+  ctx.fillStyle = waterGlow;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius + 30, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Armored outer metallic casing
+  const casingGrad = ctx.createLinearGradient(-radius, -radius, radius, radius);
+  casingGrad.addColorStop(0, "#4c6278");
+  casingGrad.addColorStop(0.5, "#283848");
+  casingGrad.addColorStop(1, "#182430");
+  ctx.fillStyle = casingGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "#6e89a3";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // Inner dark turbine basin
+  ctx.fillStyle = "#061526";
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 10, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Rotating hydroelectric blades
+  ctx.save();
+  ctx.rotate(angle);
+  const bladeCount = 6;
+  for (let i = 0; i < bladeCount; i++) {
+    ctx.rotate((Math.PI * 2) / bladeCount);
+    const bladeGrad = ctx.createLinearGradient(0, -7, radius - 12, 7);
+    bladeGrad.addColorStop(0, "#6f8aa3");
+    bladeGrad.addColorStop(1, "#293b4d");
+    ctx.fillStyle = bladeGrad;
+    ctx.beginPath();
+    ctx.moveTo(10, -5);
+    ctx.lineTo(radius - 13, -10);
+    ctx.lineTo(radius - 11, 6);
+    ctx.lineTo(10, 5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Cyan energy edge along blade tip
+    ctx.strokeStyle = "rgba(0, 229, 255, 0.55)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.moveTo(radius - 14, -9);
+    ctx.lineTo(radius - 12, 5);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Central glowing cyan hydro-core
+  const coreGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, 18);
+  coreGrad.addColorStop(0, "#c8fbff");
+  coreGrad.addColorStop(0.45, "#00e5ff");
+  coreGrad.addColorStop(1, "#0b3854");
+  ctx.fillStyle = coreGrad;
+  ctx.beginPath();
+  ctx.arc(0, 0, 16, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Metallic center cap ring
+  ctx.strokeStyle = "#8aa5bd";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, 16, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Outer housing rivets
+  ctx.fillStyle = "#8fa8bf";
+  for (let i = 0; i < 12; i++) {
+    const rAngle = (i * Math.PI * 2) / 12;
+    ctx.beginPath();
+    ctx.arc(Math.cos(rAngle) * (radius - 5), Math.sin(rAngle) * (radius - 5), 1.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Turbine identifier stencil
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "rgba(184, 236, 255, 0.78)";
+  ctx.textAlign = "center";
+  ctx.fillText(label, 0, radius + 14);
+  ctx.textAlign = "left";
+
+  ctx.restore();
+}
+
+function drawPressureChamber(chamber) {
+  const { x, y, w, h, label, phase } = chamber;
+
+  // Metallic armored shell
+  const tankGrad = ctx.createLinearGradient(x, y, x + w, y);
+  tankGrad.addColorStop(0, "#243546");
+  tankGrad.addColorStop(0.45, "#465c72");
+  tankGrad.addColorStop(1, "#1b2938");
+  ctx.fillStyle = tankGrad;
+  ctx.fillRect(x, y, w, h);
+
+  ctx.strokeStyle = "#627d96";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(x, y, w, h);
+
+  // Horizontal reinforcement bands
+  ctx.fillStyle = "#172330";
+  ctx.fillRect(x - 2, y + 14, w + 4, 8);
+  ctx.fillRect(x - 2, y + h - 22, w + 4, 8);
+
+  // Glowing cyan pressure viewport window
+  const winX = x + 18;
+  const winY = y + 34;
+  const winW = w - 36;
+  const winH = h - 68;
+  const glowLevel = 0.65 + Math.sin(ambientTime * 2.3 + phase) * 0.2;
+
+  const fluidGrad = ctx.createLinearGradient(winX, winY, winX, winY + winH);
+  fluidGrad.addColorStop(0, `rgba(0, 229, 255, ${0.35 * glowLevel})`);
+  fluidGrad.addColorStop(0.5, `rgba(0, 195, 240, ${0.75 * glowLevel})`);
+  fluidGrad.addColorStop(1, "rgba(0, 90, 130, 0.9)");
+  ctx.fillStyle = fluidGrad;
+  ctx.fillRect(winX, winY, winW, winH);
+
+  // Animated pressure fluid level line
+  const waveY = winY + 10 + Math.sin(ambientTime * 2.8 + phase) * 3;
+  ctx.strokeStyle = "#a6f7ff";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(winX, waveY);
+  ctx.lineTo(winX + winW, waveY);
+  ctx.stroke();
+
+  ctx.strokeStyle = "#0e1a26";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(winX, winY, winW, winH);
+
+  // Analog pressure gauge dial on top band
+  const gaugeX = x + w / 2;
+  const gaugeY = y + 18;
+  ctx.fillStyle = "#091522";
+  ctx.beginPath();
+  ctx.arc(gaugeX, gaugeY, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#00e5ff";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+
+  const needleAngle = -Math.PI * 0.75 + Math.sin(ambientTime * 1.9 + phase) * 0.55;
+  ctx.strokeStyle = "#ff6b4a";
+  ctx.beginPath();
+  ctx.moveTo(gaugeX, gaugeY);
+  ctx.lineTo(gaugeX + Math.cos(needleAngle) * 6, gaugeY + Math.sin(needleAngle) * 6);
+  ctx.stroke();
+
+  // Label
+  ctx.font = 'bold 10px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#9adbf0";
+  ctx.textAlign = "center";
+  ctx.fillText(label, x + w / 2, y + h - 8);
+  ctx.textAlign = "left";
+}
+
+function drawElectricalCoil(coil) {
+  const { x, y, w, h, phase } = coil;
+  const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 4.2 + phase);
+
+  // Ambient electric cyan aura
+  const aura = ctx.createRadialGradient(
+    x + w / 2,
+    y + h / 2,
+    4,
+    x + w / 2,
+    y + h / 2,
+    w * 1.6
+  );
+  aura.addColorStop(0, `rgba(0, 229, 255, ${0.22 + pulse * 0.16})`);
+  aura.addColorStop(1, "rgba(0, 229, 255, 0)");
+  ctx.fillStyle = aura;
+  ctx.fillRect(x - 24, y - 18, w + 48, h + 36);
+
+  // Top & bottom mounting caps
+  ctx.fillStyle = "#2b3d4f";
+  ctx.strokeStyle = "#6c869e";
+  ctx.lineWidth = 1.2;
+  ctx.fillRect(x, y, w, 10);
+  ctx.strokeRect(x, y, w, 10);
+  ctx.fillRect(x, y + h - 10, w, 10);
+  ctx.strokeRect(x, y + h - 10, w, 10);
+
+  // Glowing cyan energy core rod
+  ctx.fillStyle = `rgba(0, 229, 255, ${0.45 + pulse * 0.45})`;
+  ctx.fillRect(x + w / 2 - 4, y + 10, 8, h - 20);
+
+  // Metallic induction rings
+  for (let ry = y + 16; ry <= y + h - 16; ry += 10) {
+    ctx.fillStyle = "#5c7388";
+    ctx.fillRect(x + 2, ry - 2, w - 4, 4);
+    ctx.fillStyle = `rgba(140, 248, 255, ${0.35 + pulse * 0.4})`;
+    ctx.fillRect(x + 6, ry - 1, w - 12, 2);
+  }
+}
+
+function drawCorridorWall(wall) {
+  const { x, y, w, h, style } = wall;
+
+  // Pressure chambers and electrical coils have their own detailed renderers
+  if (style === "chamber" || style === "coil") {
+    return;
+  }
+
+  if (style === "housing") {
+    // Structural frame behind circular turbines
+    ctx.strokeStyle = "rgba(0, 229, 255, 0.25)";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(x, y, w, h);
+    return;
+  }
+
+  // Metallic bulkhead or cover pillar
+  const wallGrad = ctx.createLinearGradient(x, y, x + w, y + h);
+  wallGrad.addColorStop(0, "#314559");
+  wallGrad.addColorStop(0.5, "#1f3040");
+  wallGrad.addColorStop(1, "#13202c");
+  ctx.fillStyle = wallGrad;
+  ctx.fillRect(x, y, w, h);
+
+  // Beveled industrial border
+  ctx.strokeStyle = "#5b768f";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(x, y, w, h);
+
+  // Subtle cyan edge highlight for stealth visibility
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.36)";
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x + 3, y + 3, w - 6, h - 6);
+
+  // Hazard stripe band on pillars
+  if (style === "pillar") {
+    ctx.fillStyle = "rgba(0, 229, 255, 0.16)";
+    ctx.fillRect(x + 4, y + h - 16, w - 8, 8);
+  }
+}
+
+function drawPerimeterBulkheads() {
+  ctx.fillStyle = "#122130";
+  // Left & right containment walls
+  ctx.fillRect(0, 42, PLAY_BOUNDS.left, CANVAS_HEIGHT - 84);
+  ctx.fillRect(PLAY_BOUNDS.right, 42, CANVAS_WIDTH - PLAY_BOUNDS.right, CANVAS_HEIGHT - 84);
+  // Top & bottom containment walls
+  ctx.fillRect(0, 42, CANVAS_WIDTH, PLAY_BOUNDS.top - 42);
+  ctx.fillRect(0, PLAY_BOUNDS.bottom, CANVAS_WIDTH, CANVAS_HEIGHT - 42 - PLAY_BOUNDS.bottom);
+
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.34)";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(
+    PLAY_BOUNDS.left,
+    PLAY_BOUNDS.top,
+    PLAY_BOUNDS.right - PLAY_BOUNDS.left,
+    PLAY_BOUNDS.bottom - PLAY_BOUNDS.top
+  );
+}
+
+function drawWarningLight(light) {
+  const { x, y, color, phase } = light;
+  const blink = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(ambientTime * 3.6 + phase));
+
+  // Glow halo
+  const glow = ctx.createRadialGradient(x, y, 1, x, y, 22);
+  glow.addColorStop(0, color);
+  glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+
+  ctx.save();
+  ctx.globalAlpha = blink * 0.55;
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(x, y, 22, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Light fixture dome
+  ctx.globalAlpha = 0.4 + blink * 0.6;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = "#1c2c3b";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawIndicatorPanel(panel) {
+  const { x, y, w, h, phase } = panel;
+
+  ctx.fillStyle = "#0b1928";
+  ctx.strokeStyle = "#48637a";
+  ctx.lineWidth = 1.2;
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeRect(x, y, w, h);
+
+  const vertical = h > w;
+  const bars = 4;
+
+  for (let i = 0; i < bars; i++) {
+    const active = Math.sin(ambientTime * 2.5 + phase + i * 0.9) > -0.35;
+    ctx.fillStyle = active ? (i === 3 ? "#ffb833" : "#00e5ff") : "#1b3347";
+    if (vertical) {
+      ctx.fillRect(x + 4, y + 5 + i * 10, w - 8, 6);
+    } else {
+      ctx.fillRect(x + 4 + i * 6, y + 5, 4, h - 10);
+    }
+  }
+}
+
+function drawWaterParticles() {
+  for (const particle of waterParticles) {
+    const swayX = Math.sin(ambientTime * particle.driftFreq + particle.phase) * particle.driftAmp;
+    const px = particle.x + swayX;
+
+    ctx.beginPath();
+    ctx.arc(px, particle.y, particle.radius, 0, Math.PI * 2);
+    if (particle.isCyanMote) {
+      ctx.fillStyle = `rgba(0, 229, 255, ${particle.alpha + 0.14})`;
+    } else {
+      ctx.fillStyle = `rgba(170, 240, 255, ${particle.alpha})`;
+    }
+    ctx.fill();
+  }
+}
+
+function drawDepthVignette() {
+  const vignette = ctx.createRadialGradient(
+    CANVAS_WIDTH / 2,
+    CANVAS_HEIGHT / 2,
+    240,
+    CANVAS_WIDTH / 2,
+    CANVAS_HEIGHT / 2,
+    540
+  );
+  vignette.addColorStop(0, "rgba(0, 0, 0, 0)");
+  vignette.addColorStop(1, "rgba(1, 8, 18, 0.42)");
+  ctx.fillStyle = vignette;
+  ctx.fillRect(0, 42, CANVAS_WIDTH, CANVAS_HEIGHT - 84);
+}
+
+function drawStartingPad() {
+  const { x, y, radius } = START_PAD;
+
+  ctx.save();
+  ctx.translate(x, y);
+
+  ctx.fillStyle = "rgba(8, 26, 44, 0.85)";
+  ctx.beginPath();
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.45)";
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.setLineDash([4, 4]);
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.35)";
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 6, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "rgba(160, 244, 255, 0.72)";
+  ctx.textAlign = "center";
+  ctx.fillText("ENTRY", 0, radius + 11);
+  ctx.restore();
+}
+
+function drawRoundedRectPath(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+function drawPlayer() {
+  const { x, y, radius, facing, isMoving, strideTime } = player;
+  const stride = isMoving ? Math.sin(strideTime) * 3.5 : 0;
+  const bob = isMoving ? Math.abs(Math.cos(strideTime)) * -1.2 : Math.sin(ambientTime * 2.2) * 0.8;
+
+  ctx.save();
+  ctx.translate(x, y + bob);
+
+  // Self-illuminating cyan aura so the explorer stays visible even in dark/changing lighting
+  const aura = ctx.createRadialGradient(0, 0, 4, 0, 0, radius * 2.2);
+  aura.addColorStop(0, "rgba(0, 240, 255, 0.34)");
+  aura.addColorStop(0.6, "rgba(0, 229, 255, 0.12)");
+  aura.addColorStop(1, "rgba(0, 229, 255, 0)");
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius * 2.2, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Subtle floor shadow ring beneath explorer
+  ctx.fillStyle = "rgba(0, 10, 20, 0.45)";
+  ctx.beginPath();
+  ctx.ellipse(0, 16 - bob, 11, 3.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Flip horizontally according to facing direction (upright humanoid remains recognizable)
+  ctx.scale(facing, 1);
+
+  // Rear hydro-thruster backpack
+  ctx.fillStyle = "#c8e9f5";
+  ctx.strokeStyle = "#082538";
+  ctx.lineWidth = 1.4;
+  ctx.fillRect(-10, -5, 5, 11);
+  ctx.strokeRect(-10, -5, 5, 11);
+
+  // Glowing cyan thruster vent on backpack
+  ctx.fillStyle = isMoving ? "#00f5ff" : "#56cde0";
+  ctx.fillRect(-11, -2, 2.5, 5);
+
+  // Back arm
+  ctx.save();
+  ctx.translate(-3, -2);
+  ctx.rotate((-stride * 0.14));
+  ctx.fillStyle = "#bfe6f5";
+  ctx.strokeStyle = "#082538";
+  ctx.lineWidth = 1.2;
+  ctx.fillRect(-2, 0, 4, 9);
+  ctx.strokeRect(-2, 0, 4, 9);
+  ctx.fillStyle = "#00f0ff";
+  ctx.fillRect(-2, 7, 4, 2.5);
+  ctx.restore();
+
+  // Left & right legs with boots
+  const legOffsets = [
+    { ox: -3.5, swing: stride },
+    { ox: 2.5, swing: -stride }
+  ];
+  for (const leg of legOffsets) {
+    ctx.save();
+    ctx.translate(leg.ox, 6);
+    ctx.rotate(leg.swing * 0.12);
+    ctx.fillStyle = "#e6f8ff";
+    ctx.strokeStyle = "#082538";
+    ctx.lineWidth = 1.3;
+    ctx.fillRect(-2.2, 0, 4.4, 8);
+    ctx.strokeRect(-2.2, 0, 4.4, 8);
+    // Cyan armored boot trim
+    ctx.fillStyle = "#00e5ff";
+    ctx.fillRect(-2.2, 6, 5.2, 3);
+    ctx.restore();
+  }
+
+  // Explorer armored torso / body
+  const bodyGrad = ctx.createLinearGradient(-6, -6, 6, 7);
+  bodyGrad.addColorStop(0, "#ffffff");
+  bodyGrad.addColorStop(1, "#bfe8f7");
+  ctx.fillStyle = bodyGrad;
+  ctx.strokeStyle = "#082538";
+  ctx.lineWidth = 1.5;
+  drawRoundedRectPath(-6.5, -6, 13, 13, 3);
+  ctx.fill();
+  ctx.stroke();
+
+  // Glowing cyan chest power core
+  ctx.fillStyle = "#00f5ff";
+  ctx.beginPath();
+  ctx.arc(1.5, -0.5, 2.4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Front arm
+  ctx.save();
+  ctx.translate(4, -2);
+  ctx.rotate(stride * 0.14);
+  ctx.fillStyle = "#ffffff";
+  ctx.strokeStyle = "#082538";
+  ctx.lineWidth = 1.2;
+  ctx.fillRect(-2, 0, 4, 9);
+  ctx.strokeRect(-2, 0, 4, 9);
+  ctx.fillStyle = "#00f5ff";
+  ctx.fillRect(-2, 7, 4.4, 2.5);
+  ctx.restore();
+
+  // Futuristic white diving helmet
+  const helmetGrad = ctx.createRadialGradient(-2, -13, 2, 0, -11, 9);
+  helmetGrad.addColorStop(0, "#ffffff");
+  helmetGrad.addColorStop(1, "#c7ecf8");
+  ctx.fillStyle = helmetGrad;
+  ctx.strokeStyle = "#082538";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(0, -11, 8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Helmet cyan collar ring
+  ctx.strokeStyle = "#00e5ff";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(-5.5, -5.5);
+  ctx.lineTo(5.5, -5.5);
+  ctx.stroke();
+
+  // Small helmet comms antenna
+  ctx.strokeStyle = "#ffffff";
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.moveTo(-4, -17.5);
+  ctx.lineTo(-5.5, -22);
+  ctx.stroke();
+  ctx.fillStyle = "#00f5ff";
+  ctx.beginPath();
+  ctx.arc(-5.5, -22, 1.6, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Bright glowing cyan visor
+  ctx.fillStyle = "#00f5ff";
+  drawRoundedRectPath(0.5, -14.2, 6.8, 5.8, 2.2);
+  ctx.fill();
+
+  // Crisp white visor glare highlight
+  ctx.fillStyle = "#ffffff";
+  ctx.beginPath();
+  ctx.arc(4.8, -12.4, 1.3, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawHUD() {
+  // Top HUD strip reflecting centralized gameState
+  ctx.fillStyle = "rgba(3, 14, 28, 0.88)";
+  ctx.fillRect(0, 0, CANVAS_WIDTH, 42);
+
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.35)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, 42);
+  ctx.lineTo(CANVAS_WIDTH, 42);
+  ctx.stroke();
+
+  ctx.font = '13px Consolas, "Courier New", monospace';
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#b8ecff";
+
+  const metrics = [
+    `LEVEL: ${gameState.currentLevel}/${TOTAL_LEVELS}`,
+    `STATUS: ${gameState.gameStatus.toUpperCase()}`,
+    `SCORE: ${gameState.score}`,
+    `TORQUE: ${gameState.torque}%`,
+    `VISIBILITY: ${gameState.visibility}%`,
+    `HEALTH: ${gameState.playerHealth}%`
+  ];
+
+  const spacing = CANVAS_WIDTH / metrics.length;
+  metrics.forEach((label, index) => {
+    const textX = spacing * index + 18;
+    ctx.fillText(label, textX, 21);
+  });
+
+  // Bottom status bar
+  ctx.fillStyle = "rgba(3, 14, 28, 0.9)";
+  ctx.fillRect(0, CANVAS_HEIGHT - 42, CANVAS_WIDTH, 42);
+
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.32)";
+  ctx.beginPath();
+  ctx.moveTo(0, CANVAS_HEIGHT - 42);
+  ctx.lineTo(CANVAS_WIDTH, CANVAS_HEIGHT - 42);
+  ctx.stroke();
+
+  const activeDirs = [];
+  if (keys.ArrowUp || keys.w) activeDirs.push("UP");
+  if (keys.ArrowDown || keys.s) activeDirs.push("DOWN");
+  if (keys.ArrowLeft || keys.a) activeDirs.push("LEFT");
+  if (keys.ArrowRight || keys.d) activeDirs.push("RIGHT");
+
+  ctx.font = '12px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#6fbcd4";
+  const inputLabel = activeDirs.length > 0 ? activeDirs.join(" + ") : "IDLE";
+  const posLabel = `POS: ${Math.round(player.x)}, ${Math.round(player.y)}`;
+  ctx.fillText(`INPUT: ${inputLabel}   |   ${posLabel}`, 20, CANVAS_HEIGHT - 21);
+
+  ctx.textAlign = "right";
+  ctx.fillStyle = "rgba(0, 229, 255, 0.78)";
+  ctx.fillText("SECTOR 01 // TURBINE CHAMBER ACTIVE", CANVAS_WIDTH - 20, CANVAS_HEIGHT - 21);
+  ctx.textAlign = "left";
+}
+
+function draw() {
+  ctx.clearRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  drawUnderwaterBackdrop();
+  drawPipeNetwork();
+
+  for (const platform of METAL_PLATFORMS) {
+    drawMetalPlatform(platform);
+  }
+  drawStartingPad();
+  for (const wall of CORRIDOR_WALLS) {
+    drawCorridorWall(wall);
+  }
+  for (const chamber of PRESSURE_CHAMBERS) {
+    drawPressureChamber(chamber);
+  }
+  for (const coil of ELECTRICAL_COILS) {
+    drawElectricalCoil(coil);
+  }
+  for (const turbine of TURBINES) {
+    drawHydroTurbine(turbine);
+  }
+
+  drawPerimeterBulkheads();
+
+  for (const panel of INDICATOR_PANELS) {
+    drawIndicatorPanel(panel);
+  }
+  for (const light of WARNING_LIGHTS) {
+    drawWarningLight(light);
+  }
+
+  drawWaterParticles();
+  drawDepthVignette();
+  drawPlayer();
+  drawHUD();
+}
+
+// 7. CONTINUOUS GAME LOOP
+let lastTimestamp = 0;
+
+function gameLoop(timestamp = performance.now()) {
+  if (!lastTimestamp) {
+    lastTimestamp = timestamp;
+  }
+  const rawDelta = (timestamp - lastTimestamp) / 1000;
+  const deltaTime = Math.max(0, Math.min(rawDelta, 0.05));
+  lastTimestamp = timestamp;
+
+  update(deltaTime);
+  draw();
+
+  requestAnimationFrame(gameLoop);
+}
+
+requestAnimationFrame(gameLoop);
