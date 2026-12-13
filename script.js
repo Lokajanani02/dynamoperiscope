@@ -378,9 +378,9 @@ const CURRENT_ZONES = [
     id: "FLOW-H1",
     label: "HORIZONTAL FLOW",
     pattern: "horizontal",
-    x: 375,
-    y: 254,
-    w: 130,
+    x: 262,
+    y: 212,
+    w: 82,
     h: 40,
     direction: 1,
     intensity: 0.42,
@@ -434,6 +434,44 @@ const currentSystem = {
   vectorY: 0,
   intensity: 0,
   directionLabel: "CALM"
+};
+
+const INTERFERENCE_ZONES = [
+  {
+    id: "EMI-01",
+    label: "SENTRY RELAY",
+    x: 420,
+    y: 204,
+    radius: 70,
+    intensity: 0.46,
+    sentryRange: 150
+  },
+  {
+    id: "EMI-02",
+    label: "POWER JUNCTION",
+    x: 430,
+    y: 345,
+    radius: 40,
+    intensity: 0.68,
+    sentryRange: 140
+  },
+  {
+    id: "EMI-03",
+    label: "INDUCTION COIL",
+    x: 476,
+    y: 420,
+    radius: 40,
+    intensity: 0.88,
+    sentryRange: 110
+  }
+];
+
+const interferenceSystem = {
+  activeZone: null,
+  recoveryZone: null,
+  intensity: 0,
+  elapsed: 0,
+  disruptedSentries: new Set()
 };
 
 const PRESSURE_CHAMBERS = [
@@ -661,6 +699,49 @@ function updateCurrentSystem(deltaTime) {
   currentSystem.intensity = getCurrentZoneStrength(currentSystem.activeZone);
 }
 
+function updateInterference(deltaTime) {
+  interferenceSystem.elapsed += deltaTime;
+  const previousZone = interferenceSystem.activeZone;
+  let activeZone = null;
+  for (const zone of INTERFERENCE_ZONES) {
+    if (
+      Math.hypot(player.x - zone.x, player.y - zone.y) <= zone.radius &&
+      (!activeZone || zone.intensity > activeZone.intensity)
+    ) {
+      activeZone = zone;
+    }
+  }
+
+  interferenceSystem.activeZone = activeZone;
+  if (activeZone) {
+    interferenceSystem.recoveryZone = activeZone;
+  } else if (previousZone) {
+    interferenceSystem.recoveryZone = previousZone;
+  }
+
+  const targetIntensity = activeZone ? activeZone.intensity : 0;
+  const responseRate = activeZone ? 4.5 : 1.6;
+  interferenceSystem.intensity +=
+    (targetIntensity - interferenceSystem.intensity) * Math.min(1, deltaTime * responseRate);
+
+  if (!activeZone && interferenceSystem.intensity < 0.01) {
+    interferenceSystem.intensity = 0;
+    interferenceSystem.recoveryZone = null;
+  }
+
+  interferenceSystem.disruptedSentries.clear();
+  const effectZone = activeZone || interferenceSystem.recoveryZone;
+  if (effectZone && interferenceSystem.intensity > 0.04) {
+    for (const sentry of SENTRIES) {
+      if (
+        Math.hypot(player.x - sentry.x, player.y - sentry.y) <= effectZone.sentryRange
+      ) {
+        interferenceSystem.disruptedSentries.add(sentry.id);
+      }
+    }
+  }
+}
+
 function activateSonar() {
   if (
     gameState.gameStatus === "gameOver" ||
@@ -771,6 +852,7 @@ function updateSonar(deltaTime) {
 
   for (const wave of sonarSystem.waves) {
     const targets = getSonarTargets(wave.x, wave.y);
+    const effectiveRange = SONAR_CONFIG.range * (1 - interferenceSystem.intensity * 0.45);
     wave.age += deltaTime;
     wave.previousRadius = wave.radius;
     wave.radius = Math.min(
@@ -784,14 +866,21 @@ function updateSonar(deltaTime) {
       if (
         distance - target.radius <= wave.radius &&
         distance + target.radius >= wave.previousRadius &&
-        distance - target.radius <= SONAR_CONFIG.range
+        distance - target.radius <= effectiveRange
       ) {
         wave.detectedIds.add(target.id);
+        const noiseSeed = target.id.split("").reduce(
+          (total, character) => total + character.charCodeAt(0),
+          0
+        );
+        const echoError = interferenceSystem.intensity * 16;
         sonarSystem.detections.push({
           id: target.id,
           type: target.type,
           entity: target.entity,
           directionLabel: target.directionLabel,
+          echoOffsetX: Math.sin(noiseSeed * 0.71) * echoError,
+          echoOffsetY: Math.cos(noiseSeed * 0.93) * echoError,
           timer: SONAR_CONFIG.detectionDuration
         });
         sonarSystem.detectionCount += 1;
@@ -1159,6 +1248,26 @@ function drawPowerCircuit() {
     ctx.stroke();
     ctx.setLineDash([]);
 
+    const interferenceZone = interferenceSystem.activeZone || interferenceSystem.recoveryZone;
+    if (
+      interferenceZone &&
+      interferenceSystem.intensity > 0.02 &&
+      distanceToSegment(interferenceZone.x, interferenceZone.y, from, to) <= interferenceZone.radius
+    ) {
+      const flicker = 0.5 + 0.5 * Math.sin(ambientTime * 31 + index * 2.4);
+      ctx.globalAlpha = interferenceSystem.intensity * (0.45 + flicker * 0.35);
+      ctx.strokeStyle = "#d68aff";
+      ctx.lineWidth = active ? 2.8 : 2;
+      ctx.setLineDash([2, 5]);
+      ctx.lineDashOffset = ambientTime * 34;
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+
     if (active) {
       const pulse = (powerSystem.pulseTime * 0.42 + index * 0.35) % 1;
       const pulseX = from.x + (to.x - from.x) * pulse;
@@ -1318,6 +1427,10 @@ function resetPlayerStatus() {
   sonarSystem.revealedPathways = [];
   sonarSystem.detectionCount = 0;
   sonarSystem.feedbackTimer = 0;
+  interferenceSystem.activeZone = null;
+  interferenceSystem.recoveryZone = null;
+  interferenceSystem.intensity = 0;
+  interferenceSystem.disruptedSentries.clear();
   currentSystem.activeZone = null;
   currentSystem.safeZone = null;
   currentSystem.vectorX = 0;
@@ -1561,6 +1674,7 @@ updateEnergyBeam();
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
   ambientTime += deltaTime;
+  updateInterference(deltaTime);
   updateSonar(deltaTime);
 
   if (player.damageCooldown > 0) {
@@ -3254,6 +3368,17 @@ function drawSentry(sentry) {
   ctx.fillStyle = playerDetected ? "#ff8a95" : "rgba(255,182,138,0.85)";
   ctx.textAlign = "center";
   ctx.fillText(id, 0, radius + 12);
+  if (interferenceSystem.disruptedSentries.has(id)) {
+    const staticPulse = 0.45 + 0.45 * Math.sin(ambientTime * 29);
+    ctx.strokeStyle = `rgba(183, 142, 255, ${staticPulse})`;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(0, 0, radius + 7 + staticPulse * 3, -0.5, 0.5);
+    ctx.stroke();
+    ctx.fillStyle = `rgba(211, 176, 255, ${staticPulse})`;
+    ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+    ctx.fillText("COMMS STATIC", 0, -radius - 7);
+  }
   ctx.textAlign = "left";
 
   ctx.restore();
@@ -3284,6 +3409,74 @@ function drawCurrentArrow(x, y, directionX, directionY, length) {
   ctx.moveTo(endX, endY);
   ctx.lineTo(endX - directionX * 4 + directionY * 3, endY - directionY * 4 - directionX * 3);
   ctx.stroke();
+}
+
+function drawInterferenceZones() {
+  for (const zone of INTERFERENCE_ZONES) {
+    const active = interferenceSystem.activeZone === zone;
+    const recovering = interferenceSystem.recoveryZone === zone;
+    const visibility = active
+      ? 0.42 + interferenceSystem.intensity * 0.45
+      : recovering
+        ? 0.18 + interferenceSystem.intensity * 0.3
+        : 0.16;
+    ctx.save();
+    ctx.fillStyle = `rgba(157, 105, 232, ${visibility * 0.08})`;
+    ctx.strokeStyle = `rgba(193, 148, 255, ${visibility})`;
+    ctx.lineWidth = active ? 1.8 : 1;
+    ctx.setLineDash(active ? [5, 4] : [3, 7]);
+    ctx.beginPath();
+    ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = `rgba(221, 193, 255, ${visibility})`;
+    ctx.fillText(`${zone.id} // ${zone.label}`, zone.x, zone.y - zone.radius - 5);
+    ctx.restore();
+  }
+}
+
+function drawInterferenceEffects() {
+  const zone = interferenceSystem.activeZone || interferenceSystem.recoveryZone;
+  const intensity = interferenceSystem.intensity;
+  if (!zone || intensity <= 0.01) return;
+
+  ctx.save();
+  ctx.globalAlpha = intensity * 0.42;
+  ctx.strokeStyle = "#bd8bff";
+  ctx.lineWidth = 1;
+  for (let index = 0; index < 3; index += 1) {
+    const progress = (interferenceSystem.elapsed * (0.32 + index * 0.08) + index * 0.34) % 1;
+    const radius = zone.radius * progress;
+    ctx.beginPath();
+    ctx.arc(zone.x, zone.y, radius, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.fillStyle = "#d9c0ff";
+  for (let index = 0; index < 12; index += 1) {
+    const angle = interferenceSystem.elapsed * (0.45 + index * 0.013) + index * 2.4;
+    const orbitRadius = zone.radius * (0.25 + (index % 4) * 0.17);
+    const x = zone.x + Math.cos(angle) * orbitRadius;
+    const y = zone.y + Math.sin(angle) * orbitRadius;
+    const flicker = 0.45 + 0.55 * Math.sin(interferenceSystem.elapsed * 17 + index);
+    ctx.globalAlpha = intensity * 0.5 * flicker;
+    ctx.beginPath();
+    ctx.arc(x, y, 1 + (index % 3) * 0.45, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.globalAlpha = intensity * 0.13;
+  for (let index = 0; index < 5; index += 1) {
+    const y = PLAY_BOUNDS.top +
+      ((interferenceSystem.elapsed * 95 + index * 83) % (PLAY_BOUNDS.bottom - PLAY_BOUNDS.top));
+    const x = (interferenceSystem.elapsed * (130 + index * 31) + index * 119) % CANVAS_WIDTH;
+    ctx.fillRect(x, y, 35 + (index % 3) * 22, 1.5);
+  }
+  ctx.restore();
 }
 
 function drawCurrentZones() {
@@ -3419,6 +3612,8 @@ function drawSonarEffects() {
     const position = getSonarDetectionPosition(detection);
     const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 9);
     const alpha = Math.min(1, detection.timer / 0.35);
+    ctx.save();
+    ctx.translate(detection.echoOffsetX || 0, detection.echoOffsetY || 0);
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = `rgba(94, 218, 255, ${0.55 + pulse * 0.4})`;
     ctx.fillStyle = `rgba(50, 180, 255, ${0.08 + pulse * 0.08})`;
@@ -3453,6 +3648,7 @@ function drawSonarEffects() {
       ctx.fill();
       ctx.stroke();
     }
+    ctx.restore();
   }
 
   for (const wave of sonarSystem.waves) {
@@ -3835,27 +4031,46 @@ function drawCurrentHUD() {
       : "CURRENT FLOW // NORMAL";
   const direction = currentSystem.directionLabel;
   const intensity = Math.round(currentSystem.intensity * 100);
+  const signalStatus = interferenceSystem.activeZone
+    ? "SIGNAL INTERFERENCE"
+    : interferenceSystem.intensity > 0.01
+      ? "SIGNAL RECOVERING"
+      : "SIGNAL STABLE";
+  const interferenceLevel = Math.round(interferenceSystem.intensity * 100);
 
   ctx.save();
   ctx.fillStyle = "rgba(3, 14, 28, 0.94)";
-  drawRoundedRectPath(250, 49, 430, 39, 4);
+  drawRoundedRectPath(250, 49, 430, 54, 4);
   ctx.fill();
-  ctx.strokeStyle = active
-    ? "rgba(69, 197, 255, 0.75)"
-    : safe
-      ? "rgba(121, 255, 198, 0.62)"
-      : "rgba(139, 173, 193, 0.48)";
+  ctx.strokeStyle = interferenceSystem.activeZone
+    ? "rgba(193, 148, 255, 0.78)"
+    : active
+      ? "rgba(69, 197, 255, 0.75)"
+      : safe
+        ? "rgba(121, 255, 198, 0.62)"
+        : "rgba(139, 173, 193, 0.48)";
   ctx.lineWidth = 1;
   ctx.stroke();
   ctx.font = 'bold 9px Consolas, "Courier New", monospace';
   ctx.textBaseline = "middle";
-  ctx.fillStyle = active ? "#8de4ff" : safe ? "#8effd0" : "#b8ecff";
+  ctx.fillStyle = interferenceSystem.activeZone
+    ? "#d9c0ff"
+    : active
+      ? "#8de4ff"
+      : safe
+        ? "#8effd0"
+        : "#b8ecff";
   ctx.fillText(stateLabel, 260, 59);
   ctx.font = '8px Consolas, "Courier New", monospace';
   ctx.fillStyle = "#b8ecff";
   ctx.fillText(`CURRENT DIRECTION: ${direction}`, 260, 77);
   ctx.textAlign = "right";
   ctx.fillText(`CURRENT INTENSITY: ${intensity}%`, 670, 77);
+  ctx.textAlign = "left";
+  ctx.fillStyle = interferenceSystem.activeZone ? "#d9c0ff" : "#b8ecff";
+  ctx.fillText(signalStatus, 260, 92);
+  ctx.textAlign = "right";
+  ctx.fillText(`INTERFERENCE LEVEL: ${interferenceLevel}%`, 670, 92);
   ctx.restore();
 }
 
@@ -3908,6 +4123,7 @@ function draw() {
   drawSpotlightSystem();
   drawPressureZones();
   drawCurrentZones();
+  drawInterferenceZones();
   drawSafeCorridor();
   drawPowerCircuit();
   drawExitGate();
@@ -3918,6 +4134,7 @@ function draw() {
   for (const sentry of SENTRIES) drawSentry(sentry);
   drawPlayer();
   drawSonarEffects();
+  drawInterferenceEffects();
   drawPuzzleUI();
   drawAlertBanners();
   drawGateStatusBanner();
