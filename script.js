@@ -89,6 +89,7 @@ const LEVEL_OBJECTIVES = [
       { id: "checkpoint", label: "Reach all checkpoints", required: 3 },
       { id: "prisms", label: "Align all prism stalks", required: 3 },
       { id: "power", label: "Restore electrical power", required: true },
+      { id: "boss", label: "Stabilize the turbine core", required: true },
       { id: "gate", label: "Open the main sluice gate", required: "GATE-02" }
     ]
   }
@@ -167,6 +168,34 @@ const emergencyPowerSystem = {
   powerRestoredTimer: 0,
   lightingMultiplier: 1,
   pulseTime: 0
+};
+
+const TURBINE_CORE_BOSS = {
+  x: 450,
+  y: 242,
+  radius: 48,
+  rotorRadius: 62,
+  stageOneDuration: 12,
+  stageTwoDuration: 16,
+  shockwaveSpeed: 250,
+  shockwaveMaxRadius: 530
+};
+
+const bossChallenge = {
+  active: false,
+  stage: 0,
+  stageTimer: 0,
+  stability: 100,
+  mechanismAngle: 0,
+  pulseTime: 0,
+  shockwavePhase: "idle",
+  shockwaveTimer: 0,
+  shockwaveRadius: 0,
+  shockwaveHit: false,
+  message: "",
+  messageTimer: 0,
+  exitBlockedTimer: 0,
+  victory: false
 };
 
 
@@ -1848,6 +1877,7 @@ function resetPlayerStatus() {
     updateEnergyBeam();
   }
   resetMissionPerformance();
+  resetBossChallenge();
 }
 
 function findNearbyPrism() {
@@ -5013,6 +5043,16 @@ function drawMissionSummary() {
     3
   );
   ctx.fill();
+
+  const campaignRanks = Array.from({ length: TOTAL_LEVELS }, (_, index) => {
+    const completedMission = missionPerformance.completedMissions.find(
+      (candidate) => candidate.level === index + 1
+    );
+    return `L${index + 1} ${completedMission ? completedMission.rank : "--"}`;
+  }).join("   ");
+  ctx.font = '6px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#83aabd";
+  ctx.fillText(campaignRanks, CANVAS_WIDTH / 2, panel.y + 398);
 
   ctx.font = 'bold 9px Consolas, "Courier New", monospace';
   ctx.fillStyle = "#e2f8ff";
