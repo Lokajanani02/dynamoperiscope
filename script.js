@@ -1739,6 +1739,7 @@ function resetPlayerStatus() {
   emergencyPowerSystem.backupActive = false;
   emergencyPowerSystem.powerRestoredTimer = 0;
   emergencyPowerSystem.lightingMultiplier = 1;
+  emergencyPowerSystem.pulseTime = 0;
   for (const generator of EMERGENCY_GENERATORS) {
     generator.active = false;
     generator.pulse = 0;
