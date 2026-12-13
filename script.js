@@ -38,16 +38,33 @@ const CUTSCENE_DURATIONS = {
 };
 
 const cutsceneSystem = {
-  active: true,
-  scene: "opening",
+  active: false,
+  scene: null,
   level: 1,
   elapsed: 0,
   duration: CUTSCENE_DURATIONS.opening,
   queue: [],
-  playedScenes: new Set(["opening:1"]),
+  playedScenes: new Set(),
   storyMessage: "",
   storyMessageType: "info",
   storyMessageTimer: 0
+};
+
+const menuSystem = {
+  screen: "mainMenu",
+  selectedIndex: 0,
+  hoveredIndex: -1,
+  buttonRects: [],
+  animationTime: 0,
+  campaignStarted: false
+};
+
+const audioSystem = {
+  context: null,
+  masterGain: null,
+  ambientNodes: [],
+  muted: true,
+  available: true
 };
 
 const missionPerformance = {
