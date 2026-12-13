@@ -31,6 +31,20 @@ const gameState = {
   campaignCompleted: false
 };
 
+const missionPerformance = {
+  elapsedSeconds: 0,
+  objectivesCompleted: 0,
+  checkpointsReached: 0,
+  sonarUses: 0,
+  sonarEnergyUsed: 0,
+  backupPowerSeconds: 0,
+  backupEnergyUsed: 0,
+  damageTaken: 0,
+  lastObservedHealth: 100,
+  result: null,
+  completedMissions: []
+};
+
 // Per-level objectives config (expandable)
 const LEVEL_OBJECTIVES = [
   {
@@ -181,6 +195,33 @@ const player = {
 
 // Starting pad marker near the turbine chamber entrance
 const START_PAD = { x: 88, y: 280, radius: 24 };
+
+const NAVIGATION_MAP_CONFIG = {
+  cellSize: 24,
+  revealRadius: 118,
+  panel: {
+    x: CANVAS_WIDTH - 142,
+    y: CANVAS_HEIGHT - 210,
+    width: 130,
+    height: 100
+  }
+};
+
+const navigationMap = {
+  visible: true,
+  columns: Math.ceil(CANVAS_WIDTH / NAVIGATION_MAP_CONFIG.cellSize),
+  rows: Math.ceil(CANVAS_HEIGHT / NAVIGATION_MAP_CONFIG.cellSize),
+  exploredCells: new Uint8Array(
+    Math.ceil(CANVAS_WIDTH / NAVIGATION_MAP_CONFIG.cellSize) *
+    Math.ceil(CANVAS_HEIGHT / NAVIGATION_MAP_CONFIG.cellSize)
+  ),
+  renderX: player.x,
+  renderY: player.y,
+  heading: 0,
+  objectiveId: null,
+  objectivePulse: 0,
+  pulseTime: 0
+};
 
 // Rotating periscope spotlight & restricted visibility state (Phase 5)
 const spotlight = {
@@ -780,6 +821,8 @@ function activateSonar() {
   }
 
   sonarSystem.energy -= SONAR_CONFIG.energyCost;
+  missionPerformance.sonarUses += 1;
+  missionPerformance.sonarEnergyUsed += SONAR_CONFIG.energyCost;
   sonarSystem.cooldownRemaining = SONAR_CONFIG.cooldown;
   sonarSystem.detectionCount = 0;
   sonarSystem.feedbackTimer = SONAR_CONFIG.detectionDuration + 1;
@@ -965,6 +1008,11 @@ window.addEventListener(
       return;
     }
 
+    if (event.key === "m" || event.key === "M" || event.code === "KeyM") {
+      if (!event.repeat) navigationMap.visible = !navigationMap.visible;
+      return;
+    }
+
     // E key: Try gate first if near, else prism
     if (event.key === "e" || event.key === "E" || event.code === "KeyE") {
       if (!event.repeat && !keys.eHeld && gameState.gameStatus !== "gameOver") {
@@ -1079,10 +1127,21 @@ function updateEmergencyPower(deltaTime) {
         emergencyPowerSystem.backupDrainRate -
           getActiveEmergencyGeneratorCount() * emergencyPowerSystem.generatorDrainReduction
       );
+      const batteryBeforeDrain = emergencyPowerSystem.battery;
       emergencyPowerSystem.battery = Math.max(
         0,
         emergencyPowerSystem.battery - drainRate * deltaTime
       );
+      if (
+        !missionPerformance.result &&
+        gameState.gameStatus !== "gameOver" &&
+        gameState.gameStatus !== "levelComplete" &&
+        gameState.gameStatus !== "campaignComplete"
+      ) {
+        missionPerformance.backupPowerSeconds += deltaTime;
+        missionPerformance.backupEnergyUsed +=
+          batteryBeforeDrain - emergencyPowerSystem.battery;
+      }
       if (emergencyPowerSystem.battery === 0) {
         emergencyPowerSystem.backupActive = false;
         setPowerFeedback(["BACKUP BATTERY DEPLETED", "POWER FAILURE"]);
@@ -1687,6 +1746,7 @@ function isCollidingWithWalls(cx, cy, radius) {
 
 function resetPlayerStatus() {
   const wasLevelComplete = gameState.gameStatus === "levelComplete";
+  const wasCampaignComplete = gameState.gameStatus === "campaignComplete";
 
   sonarSystem.energy = 100;
   sonarSystem.cooldownRemaining = 0;
@@ -1714,6 +1774,11 @@ function resetPlayerStatus() {
     player.y = checkpoint.y;
   }
   player.facing = 1;
+  navigationMap.renderX = player.x;
+  navigationMap.renderY = player.y;
+  navigationMap.heading = 0;
+  navigationMap.objectiveId = null;
+  navigationMap.objectivePulse = 1;
   player.isMoving = false;
   player.damageCooldown = 0;
   player.hitFlashTimer = 0;
@@ -1761,7 +1826,7 @@ function resetPlayerStatus() {
   torqueSystem.pulsePhase = 0;
   clearKeys();
 
-  if (wasLevelComplete) {
+  if (wasLevelComplete || wasCampaignComplete) {
     gameState.checkpointsReached = 0;
     checkpointFeedbackTimer = 0;
     PRISMS[0].orientation = 1;
@@ -1782,6 +1847,7 @@ function resetPlayerStatus() {
     gameState.score = 0;
     updateEnergyBeam();
   }
+  resetMissionPerformance();
 }
 
 function findNearbyPrism() {
@@ -1951,6 +2017,252 @@ function updateEnergyBeam() {
 // Compute initial beam state on startup
 updateEnergyBeam();
 
+function getCompletedMissionObjectiveCount() {
+  const mission = LEVEL_OBJECTIVES[gameState.currentLevel - 1];
+  if (!mission) return 0;
+
+  let completedCount = 0;
+  for (const objective of mission.objectives) {
+    let completed = false;
+    if (objective.id === "checkpoint") {
+      completed = gameState.checkpointsReached >= objective.required;
+    } else if (objective.id === "prisms") {
+      completed =
+        PRISMS.filter((prism) => prism.orientation === prism.targetOrientation).length >=
+        objective.required;
+    } else if (objective.id === "power") {
+      completed = powerSystem.circuitConnected;
+    } else if (objective.id === "gate") {
+      const gate = HYDRAULIC_GATES.find((candidate) => candidate.id === objective.required);
+      completed = Boolean(gate && gate.state === "open");
+    }
+    if (completed) completedCount += 1;
+  }
+  return completedCount;
+}
+
+function calculateMissionRating(stats, totalObjectives) {
+  const missingObjectives = Math.max(0, totalObjectives - stats.objectivesCompleted);
+  const timePenalty = Math.min(
+    18,
+    Math.max(0, Math.floor((stats.elapsedSeconds - 120) / 60)) * 3
+  );
+  const objectivePenalty = missingObjectives * 16;
+  const damagePenalty = Math.min(24, stats.damageTaken * 0.3);
+  const sonarPenalty = Math.min(6, Math.max(0, stats.sonarUses - 5) * 1.5);
+  const backupPenalty = Math.min(8, Math.floor(stats.backupPowerSeconds / 15) * 2);
+  const points = Math.max(
+    0,
+    Math.round(
+      100 -
+      timePenalty -
+      objectivePenalty -
+      damagePenalty -
+      sonarPenalty -
+      backupPenalty
+    )
+  );
+  const rank = points >= 86 ? "S" : points >= 70 ? "A" : points >= 50 ? "B" : "C";
+  const messages = {
+    S: "Excellent performance. Facility integrity maintained.",
+    A: "Very good work. Only minor efficiency losses.",
+    B: "Good work. Review the debrief to improve your run.",
+    C: "Mission complete. Every successful return matters."
+  };
+  return { rank, points, message: messages[rank] };
+}
+
+function formatMissionTime(seconds) {
+  const totalSeconds = Math.max(0, Math.floor(seconds));
+  const minutes = Math.floor(totalSeconds / 60);
+  const remainingSeconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(remainingSeconds).padStart(2, "0")}`;
+}
+
+function updateMissionPerformance(deltaTime) {
+  if (
+    gameState.gameStatus !== "gameOver" &&
+    gameState.gameStatus !== "levelComplete" &&
+    gameState.gameStatus !== "campaignComplete"
+  ) {
+    missionPerformance.elapsedSeconds += deltaTime;
+  }
+
+  if (gameState.playerHealth < missionPerformance.lastObservedHealth) {
+    missionPerformance.damageTaken +=
+      missionPerformance.lastObservedHealth - gameState.playerHealth;
+  }
+  missionPerformance.lastObservedHealth = gameState.playerHealth;
+  missionPerformance.objectivesCompleted = getCompletedMissionObjectiveCount();
+  missionPerformance.checkpointsReached = gameState.checkpointsReached;
+}
+
+function finalizeMissionPerformance() {
+  if (missionPerformance.result) return;
+  const mission = LEVEL_OBJECTIVES[gameState.currentLevel - 1];
+  const objectivesTotal = mission ? mission.objectives.length : 0;
+  const objectivesCompleted = getCompletedMissionObjectiveCount();
+  const rating = calculateMissionRating(
+    {
+      elapsedSeconds: missionPerformance.elapsedSeconds,
+      objectivesCompleted,
+      damageTaken: missionPerformance.damageTaken,
+      sonarUses: missionPerformance.sonarUses,
+      backupPowerSeconds: missionPerformance.backupPowerSeconds
+    },
+    objectivesTotal
+  );
+  const record = {
+    level: gameState.currentLevel,
+    mission: LEVEL_CONFIGS[gameState.currentLevel - 1].name,
+    completionTime: missionPerformance.elapsedSeconds,
+    objectivesCompleted,
+    objectivesTotal,
+    checkpointsReached: gameState.checkpointsReached,
+    sonarUses: missionPerformance.sonarUses,
+    sonarEnergyUsed: missionPerformance.sonarEnergyUsed,
+    backupPowerSeconds: missionPerformance.backupPowerSeconds,
+    backupEnergyUsed: missionPerformance.backupEnergyUsed,
+    damageTaken: missionPerformance.damageTaken,
+    finalScore: gameState.score,
+    rank: rating.rank,
+    ratingPoints: rating.points,
+    message: rating.message
+  };
+  const existingIndex = missionPerformance.completedMissions.findIndex(
+    (completedMission) => completedMission.level === record.level
+  );
+  if (existingIndex === -1) {
+    missionPerformance.completedMissions.push(record);
+  } else {
+    missionPerformance.completedMissions[existingIndex] = record;
+  }
+  missionPerformance.result = record;
+  missionPerformance.objectivesCompleted = objectivesCompleted;
+  missionPerformance.checkpointsReached = gameState.checkpointsReached;
+}
+
+function resetMissionPerformance() {
+  missionPerformance.elapsedSeconds = 0;
+  missionPerformance.objectivesCompleted = getCompletedMissionObjectiveCount();
+  missionPerformance.checkpointsReached = gameState.checkpointsReached;
+  missionPerformance.sonarUses = 0;
+  missionPerformance.sonarEnergyUsed = 0;
+  missionPerformance.backupPowerSeconds = 0;
+  missionPerformance.backupEnergyUsed = 0;
+  missionPerformance.damageTaken = 0;
+  missionPerformance.lastObservedHealth = gameState.playerHealth;
+  missionPerformance.result = null;
+}
+
+function getCurrentNavigationObjective() {
+  const levelObjectives = LEVEL_OBJECTIVES[gameState.currentLevel - 1];
+  if (!levelObjectives) return null;
+
+  for (const objective of levelObjectives.objectives) {
+    if (
+      objective.id === "checkpoint" &&
+      gameState.checkpointsReached < objective.required
+    ) {
+      const checkpoint = CHECKPOINTS[gameState.checkpointsReached];
+      if (checkpoint) {
+        return {
+          id: `checkpoint:${checkpoint.id}`,
+          shortLabel: checkpoint.id,
+          x: checkpoint.x,
+          y: checkpoint.y
+        };
+      }
+    }
+
+    if (objective.id === "prisms" && puzzleState.alignedPrisms < objective.required) {
+      const prism = PRISMS
+        .filter((candidate) => candidate.orientation !== candidate.targetOrientation)
+        .sort((a, b) =>
+          Math.hypot(player.x - a.x, player.y - a.y) -
+          Math.hypot(player.x - b.x, player.y - b.y)
+        )[0];
+      if (prism) {
+        return {
+          id: `prism:${prism.id}`,
+          shortLabel: `ALIGN ${prism.id}`,
+          x: prism.x,
+          y: prism.y
+        };
+      }
+    }
+
+    if (objective.id === "power" && !powerSystem.circuitConnected) {
+      const node = POWER_NODES.find((candidate) => !candidate.active) ||
+        POWER_NODES[POWER_NODES.length - 1];
+      if (node) {
+        return {
+          id: `power:${node.id}`,
+          shortLabel: node.id,
+          x: node.x,
+          y: node.y
+        };
+      }
+    }
+
+    if (objective.id === "gate") {
+      const gate = HYDRAULIC_GATES.find((candidate) => candidate.id === objective.required);
+      if (gate && gate.state !== "open") {
+        return {
+          id: `gate:${gate.id}`,
+          shortLabel: gate.id,
+          x: gate.x + gate.w / 2,
+          y: gate.y + gate.h / 2
+        };
+      }
+    }
+  }
+
+  return gameState.gameStatus === "levelComplete" ||
+    gameState.gameStatus === "campaignComplete"
+    ? null
+    : { id: "exit", shortLabel: "EXIT", x: EXIT_GATE.x, y: EXIT_GATE.y };
+}
+
+function updateNavigationMap(deltaTime) {
+  navigationMap.pulseTime += deltaTime;
+  navigationMap.renderX +=
+    (player.x - navigationMap.renderX) * Math.min(1, deltaTime * 12);
+  navigationMap.renderY +=
+    (player.y - navigationMap.renderY) * Math.min(1, deltaTime * 12);
+  navigationMap.objectivePulse = Math.max(0, navigationMap.objectivePulse - deltaTime);
+
+  const objective = getCurrentNavigationObjective();
+  const objectiveId = objective ? objective.id : null;
+  if (objectiveId !== navigationMap.objectiveId) {
+    navigationMap.objectiveId = objectiveId;
+    navigationMap.objectivePulse = 1;
+  }
+
+  const cellSize = NAVIGATION_MAP_CONFIG.cellSize;
+  const revealRadius = NAVIGATION_MAP_CONFIG.revealRadius;
+  const minColumn = Math.max(0, Math.floor((player.x - revealRadius) / cellSize));
+  const maxColumn = Math.min(
+    navigationMap.columns - 1,
+    Math.floor((player.x + revealRadius) / cellSize)
+  );
+  const minRow = Math.max(0, Math.floor((player.y - revealRadius) / cellSize));
+  const maxRow = Math.min(
+    navigationMap.rows - 1,
+    Math.floor((player.y + revealRadius) / cellSize)
+  );
+
+  for (let row = minRow; row <= maxRow; row += 1) {
+    for (let column = minColumn; column <= maxColumn; column += 1) {
+      const cellX = (column + 0.5) * cellSize;
+      const cellY = (row + 0.5) * cellSize;
+      if (Math.hypot(player.x - cellX, player.y - cellY) <= revealRadius) {
+        navigationMap.exploredCells[row * navigationMap.columns + column] = 1;
+      }
+    }
+  }
+}
+
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
   ambientTime += deltaTime;
@@ -1999,6 +2311,10 @@ function update(deltaTime) {
     if (keys.ArrowRight || keys.d) moveX += 1;
     if (keys.ArrowUp || keys.w) moveY -= 1;
     if (keys.ArrowDown || keys.s) moveY += 1;
+  }
+
+  if (moveX !== 0 || moveY !== 0) {
+    navigationMap.heading = Math.atan2(moveY, moveX);
   }
 
   player.isMoving = moveX !== 0 || moveY !== 0 ||
@@ -2065,9 +2381,11 @@ function update(deltaTime) {
 
   // Update patrolling robotic sentries, detection, and health collision
   updateSentries(deltaTime);
+  updateMissionPerformance(deltaTime);
 
   // Update prism interaction proximity, receiver glow, and exit gate activation
   updatePuzzleSystem(deltaTime);
+  updateNavigationMap(deltaTime);
 
   // Share the E interaction across nearby nodes, gates, and prisms.
   nearbyInteraction = findNearestInteraction();
@@ -2205,8 +2523,14 @@ function updatePuzzleSystem(deltaTime) {
     EXIT_GATE.pulse += deltaTime * 3.5;
 
     const exitDist = Math.hypot(player.x - EXIT_GATE.x, player.y - EXIT_GATE.y);
-    if (exitDist <= EXIT_GATE.radius && gameState.gameStatus !== "gameOver") {
+    if (
+      exitDist <= EXIT_GATE.radius &&
+      gameState.gameStatus !== "gameOver" &&
+      gameState.gameStatus !== "levelComplete" &&
+      gameState.gameStatus !== "campaignComplete"
+    ) {
       gameState.gameStatus = "levelComplete";
+      finalizeMissionPerformance();
     }
   }
 }
@@ -4267,6 +4591,435 @@ function drawHUD() {
   ctx.textAlign = "left";
 }
 
+function isNavigationAreaExplored(x, y) {
+  const column = Math.floor(x / NAVIGATION_MAP_CONFIG.cellSize);
+  const row = Math.floor(y / NAVIGATION_MAP_CONFIG.cellSize);
+  if (
+    column < 0 ||
+    column >= navigationMap.columns ||
+    row < 0 ||
+    row >= navigationMap.rows
+  ) {
+    return false;
+  }
+  return navigationMap.exploredCells[row * navigationMap.columns + column] === 1;
+}
+
+function drawMiniMapSymbol(x, y, type, color) {
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.fillStyle = color;
+  ctx.lineWidth = 1.2;
+  if (type === "turbine") {
+    ctx.beginPath();
+    ctx.arc(x, y, 3, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y, 1, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (type === "gate") {
+    ctx.beginPath();
+    ctx.moveTo(x, y - 3);
+    ctx.lineTo(x, y + 3);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x - 2, y - 3);
+    ctx.lineTo(x - 2, y + 3);
+    ctx.moveTo(x + 2, y - 3);
+    ctx.lineTo(x + 2, y + 3);
+    ctx.stroke();
+  } else if (type === "generator") {
+    ctx.fillRect(x - 2.5, y - 2.5, 5, 5);
+  } else if (type === "checkpoint") {
+    ctx.beginPath();
+    ctx.moveTo(x - 3, y);
+    ctx.lineTo(x + 3, y);
+    ctx.moveTo(x, y - 3);
+    ctx.lineTo(x, y + 3);
+    ctx.stroke();
+  } else if (type === "power") {
+    ctx.beginPath();
+    ctx.arc(x, y, 2.5, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y, 0.8, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (type === "objective") {
+    ctx.translate(x, y);
+    ctx.rotate(Math.PI / 4);
+    ctx.fillRect(-3, -3, 6, 6);
+  }
+  ctx.restore();
+}
+
+function drawMiniMap() {
+  const panel = NAVIGATION_MAP_CONFIG.panel;
+  if (!navigationMap.visible) {
+    ctx.save();
+    ctx.fillStyle = "rgba(3, 14, 28, 0.88)";
+    ctx.strokeStyle = "rgba(0, 229, 255, 0.45)";
+    drawRoundedRectPath(panel.x + panel.width - 80, panel.y + panel.height - 24, 68, 18, 4);
+    ctx.fill();
+    ctx.stroke();
+    ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = "#b8ecff";
+    ctx.fillText("MAP OFF [M]", panel.x + panel.width - 46, panel.y + panel.height - 15);
+    ctx.restore();
+    return;
+  }
+
+  const inner = {
+    x: panel.x + 6,
+    y: panel.y + 18,
+    width: panel.width - 12,
+    height: 56
+  };
+  const world = {
+    x: PLAY_BOUNDS.left,
+    y: PLAY_BOUNDS.top,
+    width: PLAY_BOUNDS.right - PLAY_BOUNDS.left,
+    height: PLAY_BOUNDS.bottom - PLAY_BOUNDS.top
+  };
+  const scale = Math.min(inner.width / world.width, inner.height / world.height);
+  const mapWidth = world.width * scale;
+  const mapHeight = world.height * scale;
+  const mapX = inner.x + (inner.width - mapWidth) / 2;
+  const mapY = inner.y + (inner.height - mapHeight) / 2;
+  const toMap = (x, y) => ({
+    x: mapX + (x - world.x) * scale,
+    y: mapY + (y - world.y) * scale
+  });
+  const objective = getCurrentNavigationObjective();
+  const playerPoint = toMap(navigationMap.renderX, navigationMap.renderY);
+
+  ctx.save();
+  ctx.fillStyle = "rgba(2, 11, 22, 0.94)";
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.72)";
+  ctx.lineWidth = 1;
+  drawRoundedRectPath(panel.x, panel.y, panel.width, panel.height, 5);
+  ctx.fill();
+  ctx.stroke();
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#b8ecff";
+  ctx.fillText("FACILITY MAP", panel.x + 8, panel.y + 11);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#66cde2";
+  ctx.fillText("[M]", panel.x + panel.width - 8, panel.y + 11);
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(inner.x, inner.y, inner.width, inner.height);
+  ctx.clip();
+  ctx.fillStyle = "rgba(3, 16, 29, 0.98)";
+  ctx.fillRect(inner.x, inner.y, inner.width, inner.height);
+
+  const cellSize = NAVIGATION_MAP_CONFIG.cellSize;
+  for (let row = 0; row < navigationMap.rows; row += 1) {
+    for (let column = 0; column < navigationMap.columns; column += 1) {
+      if (navigationMap.exploredCells[row * navigationMap.columns + column] !== 1) {
+        continue;
+      }
+      const left = Math.max(world.x, column * cellSize);
+      const top = Math.max(world.y, row * cellSize);
+      const right = Math.min(world.x + world.width, (column + 1) * cellSize);
+      const bottom = Math.min(world.y + world.height, (row + 1) * cellSize);
+      if (right <= left || bottom <= top) continue;
+      const point = toMap(left, top);
+      ctx.fillStyle = "rgba(23, 73, 94, 0.54)";
+      ctx.fillRect(point.x, point.y, (right - left) * scale, (bottom - top) * scale);
+    }
+  }
+
+  for (const platform of METAL_PLATFORMS) {
+    if (!isNavigationAreaExplored(platform.x + platform.w / 2, platform.y + platform.h / 2)) {
+      continue;
+    }
+    const point = toMap(platform.x, platform.y);
+    ctx.strokeStyle = "rgba(101, 156, 179, 0.42)";
+    ctx.strokeRect(point.x, point.y, platform.w * scale, platform.h * scale);
+  }
+  for (const wall of CORRIDOR_WALLS) {
+    if (
+      wall.hidden ||
+      !isNavigationAreaExplored(wall.x + wall.w / 2, wall.y + wall.h / 2)
+    ) {
+      continue;
+    }
+    const point = toMap(wall.x, wall.y);
+    ctx.fillStyle = "rgba(88, 125, 145, 0.72)";
+    ctx.fillRect(point.x, point.y, wall.w * scale, wall.h * scale);
+  }
+
+  for (const turbine of TURBINES) {
+    if (isNavigationAreaExplored(turbine.x, turbine.y)) {
+      const point = toMap(turbine.x, turbine.y);
+      drawMiniMapSymbol(point.x, point.y, "turbine", "#5de8ff");
+    }
+  }
+  for (const gate of HYDRAULIC_GATES) {
+    const x = gate.x + gate.w / 2;
+    const y = gate.y + gate.h / 2;
+    if (isNavigationAreaExplored(x, y)) {
+      const point = toMap(x, y);
+      drawMiniMapSymbol(point.x, point.y, "gate", "#ffb94e");
+    }
+  }
+  for (const generator of EMERGENCY_GENERATORS) {
+    if (isNavigationAreaExplored(generator.x, generator.y)) {
+      const point = toMap(generator.x, generator.y);
+      drawMiniMapSymbol(point.x, point.y, "generator", "#82ffd2");
+    }
+  }
+  for (const checkpoint of CHECKPOINTS) {
+    if (isNavigationAreaExplored(checkpoint.x, checkpoint.y)) {
+      const point = toMap(checkpoint.x, checkpoint.y);
+      drawMiniMapSymbol(point.x, point.y, "checkpoint", "#ffca65");
+    }
+  }
+  for (const node of POWER_NODES) {
+    if (isNavigationAreaExplored(node.x, node.y)) {
+      const point = toMap(node.x, node.y);
+      drawMiniMapSymbol(point.x, point.y, "power", node.active ? "#82ffd2" : "#b8ecff");
+    }
+  }
+
+  if (objective) {
+    const objectivePoint = toMap(objective.x, objective.y);
+    const pulse = 0.5 + 0.5 * Math.sin(navigationMap.pulseTime * 6);
+    ctx.strokeStyle = `rgba(255, 105, 213, ${0.45 + pulse * 0.45})`;
+    ctx.setLineDash([2, 2]);
+    ctx.beginPath();
+    ctx.moveTo(playerPoint.x, playerPoint.y);
+    ctx.lineTo(objectivePoint.x, objectivePoint.y);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 0.7 + pulse * 0.3;
+    drawMiniMapSymbol(objectivePoint.x, objectivePoint.y, "objective", "#ff69d5");
+    if (navigationMap.objectivePulse > 0) {
+      ctx.globalAlpha = navigationMap.objectivePulse;
+      ctx.strokeStyle = "#ffb2eb";
+      ctx.beginPath();
+      ctx.arc(
+        objectivePoint.x,
+        objectivePoint.y,
+        4 + (1 - navigationMap.objectivePulse) * 5,
+        0,
+        Math.PI * 2
+      );
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.save();
+  ctx.translate(playerPoint.x, playerPoint.y);
+  ctx.rotate(navigationMap.heading);
+  ctx.fillStyle = "#69f4ff";
+  ctx.beginPath();
+  ctx.moveTo(5, 0);
+  ctx.lineTo(-3, -3);
+  ctx.lineTo(-1, 0);
+  ctx.lineTo(-3, 3);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+  ctx.restore();
+
+  ctx.font = '6px Consolas, "Courier New", monospace';
+  ctx.textBaseline = "middle";
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#ff91df";
+  ctx.fillText(`OBJ > ${objective ? objective.shortLabel : "COMPLETE"}`, panel.x + 7, panel.y + 79);
+  ctx.fillStyle = "#9bc5d5";
+  ctx.font = '5.5px Consolas, "Courier New", monospace';
+  ctx.fillText("T TURBINE G GATE E GEN + CP P NODE", panel.x + 7, panel.y + 91);
+  ctx.restore();
+}
+
+function drawMissionSummaryStat(label, value, x, y, width, color = "#d8f3ff") {
+  ctx.font = '9px Consolas, "Courier New", monospace';
+  ctx.textAlign = "left";
+  ctx.fillStyle = "#83aabd";
+  ctx.fillText(label, x, y);
+  ctx.textAlign = "right";
+  ctx.fillStyle = color;
+  ctx.fillText(value, x + width, y);
+}
+
+function drawMissionSummary() {
+  const record = missionPerformance.result;
+  if (
+    !record ||
+    (gameState.gameStatus !== "levelComplete" &&
+      gameState.gameStatus !== "campaignComplete")
+  ) {
+    return;
+  }
+
+  const panel = { x: 102, y: 48, width: 696, height: 454 };
+  const rankColors = { S: "#9affdf", A: "#70eaff", B: "#ffcf70", C: "#ff9d9d" };
+  const rankColor = rankColors[record.rank] || "#d8f3ff";
+  const completedMissions = missionPerformance.completedMissions.length;
+  const progress = Math.min(1, completedMissions / TOTAL_LEVELS);
+  const backupTime = record.backupPowerSeconds.toFixed(1);
+  const backupEnergy = record.backupEnergyUsed.toFixed(1);
+  const continuePrompt = gameState.gameStatus === "campaignComplete"
+    ? "PRESS R TO REPLAY MISSION"
+    : gameState.currentLevel < TOTAL_LEVELS
+      ? `PRESS R TO BEGIN LEVEL ${gameState.currentLevel + 1}`
+      : "PRESS R TO COMPLETE CAMPAIGN";
+
+  ctx.save();
+  ctx.fillStyle = "rgba(1, 7, 18, 0.88)";
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  const panelGradient = ctx.createLinearGradient(0, panel.y, 0, panel.y + panel.height);
+  panelGradient.addColorStop(0, "rgba(8, 29, 48, 0.98)");
+  panelGradient.addColorStop(1, "rgba(3, 14, 28, 0.99)");
+  ctx.fillStyle = panelGradient;
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.76)";
+  ctx.lineWidth = 1.5;
+  drawRoundedRectPath(panel.x, panel.y, panel.width, panel.height, 8);
+  ctx.fill();
+  ctx.stroke();
+
+  const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 2.2);
+  ctx.strokeStyle = `rgba(0, 229, 255, ${0.1 + pulse * 0.12})`;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(panel.x + panel.width - 44, panel.y + 43, 19 + pulse * 5, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(panel.x + panel.width - 44, panel.y + 43, 9 + pulse * 3, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = 'bold 10px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#77dff0";
+  ctx.fillText(
+    gameState.gameStatus === "campaignComplete" ? "CAMPAIGN DEBRIEF" : "MISSION DEBRIEF",
+    CANVAS_WIDTH / 2,
+    panel.y + 27
+  );
+  ctx.font = 'bold 14px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#e5faff";
+  ctx.fillText(`L${record.level} // ${record.mission}`, CANVAS_WIDTH / 2, panel.y + 54);
+
+  ctx.font = 'bold 44px Consolas, "Courier New", monospace';
+  ctx.fillStyle = rankColor;
+  ctx.fillText(record.rank, CANVAS_WIDTH / 2, panel.y + 103);
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = rankColor;
+  ctx.fillText(`RANK // ${record.ratingPoints} PERFORMANCE POINTS`, CANVAS_WIDTH / 2, panel.y + 134);
+  ctx.font = '10px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#c3dce8";
+  ctx.fillText(record.message, CANVAS_WIDTH / 2, panel.y + 158);
+
+  ctx.strokeStyle = "rgba(0, 229, 255, 0.26)";
+  ctx.beginPath();
+  ctx.moveTo(panel.x + 28, panel.y + 178);
+  ctx.lineTo(panel.x + panel.width - 28, panel.y + 178);
+  ctx.moveTo(CANVAS_WIDTH / 2, panel.y + 193);
+  ctx.lineTo(CANVAS_WIDTH / 2, panel.y + 337);
+  ctx.stroke();
+
+  const leftX = panel.x + 38;
+  const rightX = CANVAS_WIDTH / 2 + 22;
+  const columnWidth = panel.width / 2 - 60;
+  const rowYs = [panel.y + 210, panel.y + 248, panel.y + 286, panel.y + 324];
+  drawMissionSummaryStat(
+    "COMPLETION TIME",
+    formatMissionTime(record.completionTime),
+    leftX,
+    rowYs[0],
+    columnWidth,
+    "#dff9ff"
+  );
+  drawMissionSummaryStat(
+    "OBJECTIVES",
+    `${record.objectivesCompleted} / ${record.objectivesTotal}`,
+    leftX,
+    rowYs[1],
+    columnWidth
+  );
+  drawMissionSummaryStat(
+    "CHECKPOINTS",
+    `${record.checkpointsReached} / ${CHECKPOINTS.length}`,
+    leftX,
+    rowYs[2],
+    columnWidth
+  );
+  drawMissionSummaryStat(
+    "DAMAGE TAKEN",
+    `${Math.round(record.damageTaken)} HP`,
+    leftX,
+    rowYs[3],
+    columnWidth,
+    record.damageTaken > 0 ? "#ffb8a8" : "#9affdf"
+  );
+
+  drawMissionSummaryStat(
+    "FINAL SCORE",
+    String(record.finalScore),
+    rightX,
+    rowYs[0],
+    columnWidth
+  );
+  drawMissionSummaryStat(
+    "SONAR PULSES",
+    String(record.sonarUses),
+    rightX,
+    rowYs[1],
+    columnWidth
+  );
+  drawMissionSummaryStat(
+    "SONAR ENERGY USED",
+    `${Math.round(record.sonarEnergyUsed)} UNITS`,
+    rightX,
+    rowYs[2],
+    columnWidth
+  );
+  drawMissionSummaryStat(
+    "BACKUP POWER",
+    `${backupTime}s / ${backupEnergy}%`,
+    rightX,
+    rowYs[3],
+    columnWidth,
+    "#ffcf70"
+  );
+
+  ctx.textAlign = "center";
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#a9c8d8";
+  ctx.fillText(
+    `CAMPAIGN PROGRESS // ${completedMissions} OF ${TOTAL_LEVELS} MISSIONS`,
+    CANVAS_WIDTH / 2,
+    panel.y + 367
+  );
+  ctx.fillStyle = "rgba(0, 229, 255, 0.16)";
+  drawRoundedRectPath(panel.x + 154, panel.y + 379, panel.width - 308, 7, 3);
+  ctx.fill();
+  ctx.fillStyle = rankColor;
+  drawRoundedRectPath(
+    panel.x + 154,
+    panel.y + 379,
+    (panel.width - 308) * progress,
+    7,
+    3
+  );
+  ctx.fill();
+
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#e2f8ff";
+  ctx.fillText(continuePrompt, CANVAS_WIDTH / 2, panel.y + 417);
+  ctx.restore();
+}
+
 function drawSonarHUD() {
   const isScanning = sonarSystem.waves.length > 0;
   const isRecharging = sonarSystem.cooldownRemaining > 0 ||
@@ -4433,6 +5186,8 @@ function draw() {
   drawPowerStatusIndicator();
   drawSonarHUD();
   drawCurrentHUD();
+  drawMiniMap();
+  drawMissionSummary();
 }
 // Draw gate status banner and HUD integration
 function drawGateStatusBanner() {
