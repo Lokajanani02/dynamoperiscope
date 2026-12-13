@@ -105,6 +105,7 @@ const HYDRAULIC_GATES = [
     pressureMax: 45, // only opens at low pressure
     blocksWallIndex: 7,
     requiresPower: true,
+    backupPowerEligible: true,
     statusMsg: "",
     statusLight: 0
   }
@@ -126,6 +127,31 @@ const powerSystem = {
   feedbackMessage: null,
   feedbackQueue: [],
   feedbackTimer: 0,
+  pulseTime: 0
+};
+
+const GENERATOR_INTERACT_RADIUS = 38;
+const EMERGENCY_GENERATORS = [
+  { id: "GEN-01", x: 145, y: 310, radius: 12, active: false, pulse: 0 },
+  { id: "GEN-02", x: 735, y: 230, radius: 12, active: false, pulse: 0 }
+];
+
+const emergencyPowerSystem = {
+  battery: 100,
+  batteryCapacity: 100,
+  failureActive: false,
+  failureRemaining: 0,
+  failureCountdown: 26,
+  failureDuration: 8,
+  nextFailureDelay: 42,
+  backupActive: false,
+  backupDrainRate: 9.5,
+  generatorDrainReduction: 2,
+  batteryRechargeRate: 2.5,
+  generatorRechargeRate: 2.5,
+  minimumBackupReserve: 12,
+  powerRestoredTimer: 0,
+  lightingMultiplier: 1,
   pulseTime: 0
 };
 
@@ -964,6 +990,15 @@ function findNearestInteraction() {
   let nearest = null;
   let nearestDistance = Infinity;
 
+  for (let index = 0; index < EMERGENCY_GENERATORS.length; index += 1) {
+    const generator = EMERGENCY_GENERATORS[index];
+    const distance = Math.hypot(player.x - generator.x, player.y - generator.y);
+    if (distance <= GENERATOR_INTERACT_RADIUS && distance < nearestDistance) {
+      nearest = { type: "generator", index };
+      nearestDistance = distance;
+    }
+  }
+
   for (let index = 0; index < POWER_NODES.length; index += 1) {
     const node = POWER_NODES[index];
     const distance = Math.hypot(player.x - node.x, player.y - node.y);
@@ -1000,6 +1035,110 @@ function setPowerFeedback(messages) {
   powerSystem.feedbackTimer = 0.9;
 }
 
+function getActiveEmergencyGeneratorCount() {
+  return EMERGENCY_GENERATORS.filter((generator) => generator.active).length;
+}
+
+function triggerPowerFailure() {
+  emergencyPowerSystem.failureActive = true;
+  emergencyPowerSystem.failureRemaining = emergencyPowerSystem.failureDuration;
+  emergencyPowerSystem.powerRestoredTimer = 0;
+  const generatorCount = getActiveEmergencyGeneratorCount();
+  const drainRate = Math.max(
+    2,
+    emergencyPowerSystem.backupDrainRate -
+      generatorCount * emergencyPowerSystem.generatorDrainReduction
+  );
+  const requiredCharge = Math.max(
+    emergencyPowerSystem.minimumBackupReserve,
+    emergencyPowerSystem.failureDuration * drainRate
+  );
+  emergencyPowerSystem.backupActive = emergencyPowerSystem.battery >= requiredCharge;
+
+  setPowerFeedback(
+    emergencyPowerSystem.backupActive
+      ? ["POWER FAILURE", "BACKUP POWER ACTIVE"]
+      : ["POWER FAILURE", "BACKUP BATTERY LOW"]
+  );
+}
+
+function updateEmergencyPower(deltaTime) {
+  emergencyPowerSystem.pulseTime += deltaTime;
+  for (const generator of EMERGENCY_GENERATORS) {
+    generator.pulse += deltaTime;
+  }
+
+  if (emergencyPowerSystem.failureActive) {
+    emergencyPowerSystem.failureRemaining = Math.max(
+      0,
+      emergencyPowerSystem.failureRemaining - deltaTime
+    );
+    if (emergencyPowerSystem.backupActive) {
+      const drainRate = Math.max(
+        2,
+        emergencyPowerSystem.backupDrainRate -
+          getActiveEmergencyGeneratorCount() * emergencyPowerSystem.generatorDrainReduction
+      );
+      emergencyPowerSystem.battery = Math.max(
+        0,
+        emergencyPowerSystem.battery - drainRate * deltaTime
+      );
+      if (emergencyPowerSystem.battery === 0) {
+        emergencyPowerSystem.backupActive = false;
+        setPowerFeedback(["BACKUP BATTERY DEPLETED", "POWER FAILURE"]);
+      }
+    }
+
+    if (emergencyPowerSystem.failureRemaining === 0) {
+      emergencyPowerSystem.failureActive = false;
+      emergencyPowerSystem.backupActive = false;
+      emergencyPowerSystem.powerRestoredTimer = 4;
+      emergencyPowerSystem.failureCountdown = emergencyPowerSystem.nextFailureDelay;
+      setPowerFeedback(["POWER RESTORED"]);
+    }
+  } else {
+    emergencyPowerSystem.powerRestoredTimer = Math.max(
+      0,
+      emergencyPowerSystem.powerRestoredTimer - deltaTime
+    );
+    const generatorCount = getActiveEmergencyGeneratorCount();
+    emergencyPowerSystem.battery = Math.min(
+      emergencyPowerSystem.batteryCapacity,
+      emergencyPowerSystem.battery +
+        (emergencyPowerSystem.batteryRechargeRate +
+          generatorCount * emergencyPowerSystem.generatorRechargeRate) * deltaTime
+    );
+
+    const gameIsActive =
+      gameState.gameStatus !== "gameOver" &&
+      gameState.gameStatus !== "levelComplete" &&
+      gameState.gameStatus !== "campaignComplete";
+    if (powerSystem.circuitConnected && gameIsActive) {
+      emergencyPowerSystem.failureCountdown -= deltaTime;
+      if (emergencyPowerSystem.failureCountdown <= 0) {
+        triggerPowerFailure();
+      }
+    }
+  }
+
+  const targetLightingMultiplier = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive ? 0.72 : 1.28
+    : 1;
+  emergencyPowerSystem.lightingMultiplier +=
+    (targetLightingMultiplier - emergencyPowerSystem.lightingMultiplier) *
+    Math.min(1, deltaTime * 2.5);
+}
+
+function toggleEmergencyGenerator(index) {
+  const generator = EMERGENCY_GENERATORS[index];
+  if (!generator) return;
+  generator.active = !generator.active;
+  generator.pulse = 0;
+  setPowerFeedback([
+    `${generator.id} ${generator.active ? "ONLINE" : "STANDBY"}`
+  ]);
+}
+
 function tryActivateNearbyPowerNode() {
   if (nearbyPowerNodeIndex === null) return;
   const index = nearbyPowerNodeIndex;
@@ -1033,7 +1172,9 @@ function tryActivateNearbyPowerNode() {
 
 function tryInteractWithNearest() {
   if (!nearbyInteraction) return;
-  if (nearbyInteraction.type === "power") {
+  if (nearbyInteraction.type === "generator") {
+    toggleEmergencyGenerator(nearbyInteraction.index);
+  } else if (nearbyInteraction.type === "power") {
     tryActivateNearbyPowerNode();
   } else if (nearbyInteraction.type === "gate") {
     tryActivateNearbyGate();
@@ -1076,7 +1217,16 @@ function tryActivateNearbyGate() {
   const gate = HYDRAULIC_GATES[gateNearbyIndex];
   // Only allow interaction if not animating
   if (gate.state === "opening" || gate.state === "closing") return;
-  if (gate.state !== "open" && gate.requiresPower && !powerSystem.circuitConnected) {
+  const normalPowerAvailable =
+    powerSystem.circuitConnected && !emergencyPowerSystem.failureActive;
+  const backupPowerAvailable =
+    gate.backupPowerEligible && emergencyPowerSystem.backupActive;
+  if (
+    gate.state !== "open" &&
+    gate.requiresPower &&
+    !normalPowerAvailable &&
+    !backupPowerAvailable
+  ) {
     gate.statusMsg = "GATE LOCKED";
     gate.statusLight = 0;
     gameState.gateStatusMessage = `${gate.id}: GATE LOCKED`;
@@ -1323,10 +1473,83 @@ function drawPowerCircuit() {
   ctx.restore();
 }
 
+function drawEmergencyGenerators() {
+  for (let index = 0; index < EMERGENCY_GENERATORS.length; index += 1) {
+    const generator = EMERGENCY_GENERATORS[index];
+    const nearby = nearbyInteraction?.type === "generator" &&
+      nearbyInteraction.index === index;
+    const pulse = 0.5 + 0.5 * Math.sin(emergencyPowerSystem.pulseTime * 5 + index);
+    const powered = generator.active || emergencyPowerSystem.backupActive;
+    const color = powered ? "#8effd0" : "#ffca65";
+    const restorationPulse = emergencyPowerSystem.powerRestoredTimer > 0
+      ? emergencyPowerSystem.powerRestoredTimer / 4
+      : 0;
+
+    ctx.save();
+    const glow = ctx.createRadialGradient(
+      generator.x,
+      generator.y,
+      2,
+      generator.x,
+      generator.y,
+      28 + pulse * 8
+    );
+    glow.addColorStop(0, `${powered ? "rgba(90, 255, 207," : "rgba(255, 188, 80,"} ${0.12 + pulse * 0.16})`);
+    glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(generator.x, generator.y, 30 + pulse * 8, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = "#14283a";
+    ctx.strokeStyle = nearby ? "#d8ffff" : color;
+    ctx.lineWidth = nearby ? 2 : 1.4;
+    drawRoundedRectPath(generator.x - 11, generator.y - 13, 22, 26, 3);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = powered ? `rgba(142, 255, 208, ${0.5 + pulse * 0.45})` : "#8a6e3c";
+    ctx.fillRect(generator.x - 6, generator.y - 8, 12, 4);
+    ctx.fillRect(generator.x - 6, generator.y - 1, 12, 4);
+    ctx.fillStyle = "#e9faff";
+    ctx.beginPath();
+    ctx.moveTo(generator.x + 1, generator.y - 8);
+    ctx.lineTo(generator.x - 4, generator.y + 1);
+    ctx.lineTo(generator.x, generator.y + 1);
+    ctx.lineTo(generator.x - 1, generator.y + 8);
+    ctx.lineTo(generator.x + 5, generator.y - 1);
+    ctx.lineTo(generator.x + 1, generator.y - 1);
+    ctx.closePath();
+    ctx.fill();
+
+    if (restorationPulse > 0) {
+      ctx.globalAlpha = restorationPulse * (0.25 + pulse * 0.35);
+      ctx.strokeStyle = "#8effd0";
+      ctx.beginPath();
+      ctx.arc(generator.x, generator.y, 20 + (1 - restorationPulse) * 24, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.globalAlpha = 1;
+    ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = powered ? "#aaffdf" : "#d5c18f";
+    ctx.fillText(`${generator.id} ${generator.active ? "ONLINE" : "STANDBY"}`, generator.x, generator.y + 23);
+    if (nearby) {
+      ctx.fillStyle = "#efffff";
+      ctx.fillText(generator.active ? "[E] STANDBY" : "[E] ACTIVATE", generator.x, generator.y - 19);
+    }
+    ctx.restore();
+  }
+}
+
 function drawPowerFeedback() {
   if (!powerSystem.feedbackMessage) return;
-  const isFailure = powerSystem.feedbackMessage === "CIRCUIT INCOMPLETE" ||
-    powerSystem.feedbackMessage === "GATE LOCKED";
+  const isFailure =
+    powerSystem.feedbackMessage === "CIRCUIT INCOMPLETE" ||
+    powerSystem.feedbackMessage === "GATE LOCKED" ||
+    powerSystem.feedbackMessage === "POWER FAILURE" ||
+    powerSystem.feedbackMessage === "BACKUP BATTERY LOW" ||
+    powerSystem.feedbackMessage === "BACKUP BATTERY DEPLETED";
   drawStatusBanner(
     powerSystem.feedbackMessage,
     116,
@@ -1338,19 +1561,64 @@ function drawPowerFeedback() {
 
 function drawPowerStatusIndicator() {
   const activeCount = POWER_NODES.filter((node) => node.active).length;
-  const label = powerSystem.circuitConnected ? "POWER: ONLINE" : `POWER: ${activeCount}/3`;
+  const label = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive
+      ? "POWER: FAILOVER"
+      : "POWER: OFFLINE"
+    : powerSystem.circuitConnected
+      ? "POWER: ONLINE"
+      : `POWER: ${activeCount}/3`;
+  const supplyStatus = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive
+      ? "BACKUP POWER ACTIVE"
+      : "POWER FAILURE"
+    : emergencyPowerSystem.powerRestoredTimer > 0
+      ? "POWER RESTORED"
+      : powerSystem.circuitConnected ? "NORMAL POWER" : "GRID NOT ROUTED";
   ctx.save();
   ctx.fillStyle = "rgba(3, 14, 28, 0.9)";
-  drawRoundedRectPath(752, 51, 132, 23, 4);
+  drawRoundedRectPath(742, 49, 146, 55, 4);
   ctx.fill();
-  ctx.strokeStyle = powerSystem.circuitConnected ? "#00e5ff" : "rgba(139, 173, 193, 0.7)";
+  ctx.strokeStyle = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive ? "#ffca65" : "#ff5c6c"
+    : powerSystem.circuitConnected ? "#00e5ff" : "rgba(139, 173, 193, 0.7)";
   ctx.lineWidth = 1;
   ctx.stroke();
-  ctx.font = 'bold 10px Consolas, "Courier New", monospace';
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillStyle = powerSystem.circuitConnected ? "#b8ffff" : "#b7cbd5";
-  ctx.fillText(label, 818, 62.5);
+  ctx.fillStyle = emergencyPowerSystem.failureActive && !emergencyPowerSystem.backupActive
+    ? "#ff9ba2"
+    : powerSystem.circuitConnected ? "#b8ffff" : "#b7cbd5";
+  ctx.fillText(label, 815, 59);
+  ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+  ctx.fillStyle = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive ? "#ffdc93" : "#ff9ba2"
+    : emergencyPowerSystem.powerRestoredTimer > 0 ? "#8effd0" : "#b8ecff";
+  ctx.fillText(supplyStatus, 815, 76);
+  ctx.fillStyle = "#b8ecff";
+  ctx.fillText(
+    `BATTERY LEVEL: ${Math.round(emergencyPowerSystem.battery)}%`,
+    815,
+    91
+  );
+  ctx.restore();
+}
+
+function drawEmergencyPowerEffects() {
+  if (!emergencyPowerSystem.failureActive) return;
+  const pulse = 0.5 + 0.5 * Math.sin(emergencyPowerSystem.pulseTime * 9);
+  ctx.save();
+  ctx.globalAlpha = emergencyPowerSystem.backupActive
+    ? 0.025 + pulse * 0.025
+    : 0.04 + pulse * 0.04;
+  ctx.fillStyle = emergencyPowerSystem.backupActive ? "#d28a3e" : "#c54d68";
+  ctx.fillRect(0, 42, CANVAS_WIDTH, CANVAS_HEIGHT - 126);
+  if (pulse > 0.82) {
+    ctx.globalAlpha = 0.12;
+    ctx.fillStyle = "#d8efff";
+    ctx.fillRect(0, 42 + pulse * 260, CANVAS_WIDTH, 1);
+  }
   ctx.restore();
 }
 
@@ -1464,6 +1732,17 @@ function resetPlayerStatus() {
   powerSystem.feedbackMessage = null;
   powerSystem.feedbackQueue = [];
   powerSystem.feedbackTimer = 0;
+  emergencyPowerSystem.battery = emergencyPowerSystem.batteryCapacity;
+  emergencyPowerSystem.failureActive = false;
+  emergencyPowerSystem.failureRemaining = 0;
+  emergencyPowerSystem.failureCountdown = 26;
+  emergencyPowerSystem.backupActive = false;
+  emergencyPowerSystem.powerRestoredTimer = 0;
+  emergencyPowerSystem.lightingMultiplier = 1;
+  for (const generator of EMERGENCY_GENERATORS) {
+    generator.active = false;
+    generator.pulse = 0;
+  }
   for (const wall of CORRIDOR_WALLS) wall.hidden = false;
   for (const gate of HYDRAULIC_GATES) {
     gate.state = "closed";
@@ -1703,6 +1982,7 @@ function update(deltaTime) {
   updateTorqueSystem(deltaTime);
   updatePressureSystem(deltaTime);
   updatePowerCircuit(deltaTime);
+  updateEmergencyPower(deltaTime);
   updateHydraulicGates(deltaTime);
   updateCurrentSystem(deltaTime);
 
@@ -2568,11 +2848,17 @@ function drawPerimeterBulkheads() {
 
 function drawWarningLight(light) {
   const { x, y, color, phase } = light;
-  const blink = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(ambientTime * 3.6 + phase));
+  const blinkRate = emergencyPowerSystem.failureActive ? 7.5 : 3.6;
+  const warningColor = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive ? "#ffca65" : "#ff5c6c"
+    : emergencyPowerSystem.powerRestoredTimer > 0
+      ? "#8effd0"
+      : color;
+  const blink = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(ambientTime * blinkRate + phase));
 
   // Glow halo
   const glow = ctx.createRadialGradient(x, y, 1, x, y, 22);
-  glow.addColorStop(0, color);
+  glow.addColorStop(0, warningColor);
   glow.addColorStop(1, "rgba(0, 0, 0, 0)");
 
   ctx.save();
@@ -2584,7 +2870,7 @@ function drawWarningLight(light) {
 
   // Light fixture dome
   ctx.globalAlpha = 0.4 + blink * 0.6;
-  ctx.fillStyle = color;
+  ctx.fillStyle = warningColor;
   ctx.beginPath();
   ctx.arc(x, y, 4, 0, Math.PI * 2);
   ctx.fill();
@@ -2645,6 +2931,7 @@ function traceSpotlightCone(halfAngle) {
 function drawSpotlightSystem() {
   const { x, y, angle, halfAngle, softEdge, range } = spotlight;
   const playHeight = CANVAS_HEIGHT - 84;
+  const lightingMultiplier = emergencyPowerSystem.lightingMultiplier;
 
   ctx.save();
 
@@ -2654,13 +2941,13 @@ function drawSpotlightSystem() {
   ctx.clip();
 
   // 1. Darken surroundings outside the spotlight using two soft-stepped even-odd fills
-  ctx.fillStyle = "rgba(1, 7, 16, 0.52)";
+  ctx.fillStyle = `rgba(1, 7, 16, ${0.52 * lightingMultiplier})`;
   ctx.beginPath();
   ctx.rect(0, 42, CANVAS_WIDTH, playHeight);
   traceSpotlightCone(halfAngle + softEdge);
   ctx.fill("evenodd");
 
-  ctx.fillStyle = "rgba(1, 7, 16, 0.36)";
+  ctx.fillStyle = `rgba(1, 7, 16, ${0.36 * lightingMultiplier})`;
   ctx.beginPath();
   ctx.rect(0, 42, CANVAS_WIDTH, playHeight);
   traceSpotlightCone(halfAngle);
@@ -4126,6 +4413,7 @@ function draw() {
   drawInterferenceZones();
   drawSafeCorridor();
   drawPowerCircuit();
+  drawEmergencyGenerators();
   drawExitGate();
   drawEnergyEmitter();
   drawEnergyReceiver();
@@ -4135,6 +4423,7 @@ function draw() {
   drawPlayer();
   drawSonarEffects();
   drawInterferenceEffects();
+  drawEmergencyPowerEffects();
   drawPuzzleUI();
   drawAlertBanners();
   drawGateStatusBanner();
