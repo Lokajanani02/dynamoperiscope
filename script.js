@@ -27,6 +27,7 @@ const gameState = {
   missionProgress: null,
   missionFeedback: null,
   missionFeedbackTimer: 0,
+  missionUnsafe: false,
   campaignCompleted: false
 };
 
