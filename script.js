@@ -56,6 +56,7 @@ const menuSystem = {
   hoveredIndex: -1,
   buttonRects: [],
   animationTime: 0,
+  transitionTimer: 0.24,
   campaignStarted: false
 };
 
@@ -64,7 +65,9 @@ const audioSystem = {
   masterGain: null,
   ambientNodes: [],
   muted: true,
-  available: true
+  available:
+    typeof window.AudioContext === "function" ||
+    typeof window.webkitAudioContext === "function"
 };
 
 const missionPerformance = {
@@ -318,7 +321,9 @@ const SENTRIES = [
     speed: 88,
     baseSpeed: 88,
     direction: 1,
+    initialDirection: 1,
     progress: 0,
+    initialProgress: 0,
     angle: 0,
     playerDetected: false
   },
@@ -333,8 +338,11 @@ const SENTRIES = [
     radius: 15,
     detectionRadius: 72,
     speed: 96,
+    baseSpeed: 96,
     direction: -1,
+    initialDirection: -1,
     progress: 240,
+    initialProgress: 240,
     angle: -Math.PI / 2,
     playerDetected: false
   }
@@ -1154,6 +1162,8 @@ function showStoryMessage(message, type = "info", duration = 3.2) {
   cutsceneSystem.storyMessage = message;
   cutsceneSystem.storyMessageType = type;
   cutsceneSystem.storyMessageTimer = duration;
+  if (type === "success") playGameSound("objective");
+  if (type === "warning") playGameSound("warning");
 }
 
 function drawCutsceneCore(alpha) {
@@ -1297,6 +1307,368 @@ function drawStoryMessage() {
   ctx.restore();
 }
 
+function initializeAudio() {
+  if (audioSystem.context) return true;
+
+  const AudioContextConstructor = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextConstructor) {
+    audioSystem.available = false;
+    return false;
+  }
+
+  audioSystem.context = new AudioContextConstructor();
+  audioSystem.masterGain = audioSystem.context.createGain();
+  audioSystem.masterGain.gain.value = 0;
+  audioSystem.masterGain.connect(audioSystem.context.destination);
+
+  const lowDrone = audioSystem.context.createOscillator();
+  const lowDroneGain = audioSystem.context.createGain();
+  lowDrone.type = "sine";
+  lowDrone.frequency.value = 48;
+  lowDroneGain.gain.value = 0.035;
+  lowDrone.connect(lowDroneGain);
+  lowDroneGain.connect(audioSystem.masterGain);
+  lowDrone.start();
+
+  const waterTone = audioSystem.context.createOscillator();
+  const waterToneGain = audioSystem.context.createGain();
+  waterTone.type = "sine";
+  waterTone.frequency.value = 72;
+  waterToneGain.gain.value = 0.018;
+  waterTone.connect(waterToneGain);
+  waterToneGain.connect(audioSystem.masterGain);
+  waterTone.start();
+  audioSystem.ambientNodes = [lowDrone, waterTone];
+  return true;
+}
+
+function setAudioMuted(muted) {
+  if (!muted && !initializeAudio()) {
+    audioSystem.muted = true;
+    return;
+  }
+
+  audioSystem.muted = muted;
+  if (audioSystem.masterGain) {
+    const now = audioSystem.context.currentTime;
+    audioSystem.masterGain.gain.cancelScheduledValues(now);
+    audioSystem.masterGain.gain.setTargetAtTime(muted ? 0 : 0.24, now, 0.08);
+  }
+
+  if (!muted && audioSystem.context.state === "suspended") {
+    const resumePromise = audioSystem.context.resume();
+    if (resumePromise && typeof resumePromise.catch === "function") {
+      resumePromise.catch(() => {
+        audioSystem.muted = true;
+        audioSystem.masterGain.gain.setValueAtTime(0, audioSystem.context.currentTime);
+      });
+    }
+  }
+}
+
+function toggleAudio() {
+  setAudioMuted(!audioSystem.muted);
+  if (!audioSystem.muted) playGameSound("select");
+}
+
+function playGameSound(kind) {
+  if (audioSystem.muted || !audioSystem.context || !audioSystem.masterGain) return;
+
+  const sounds = {
+    select: { frequency: 440, duration: 0.07, waveform: "sine" },
+    interact: { frequency: 560, duration: 0.1, waveform: "triangle" },
+    objective: { frequency: 720, duration: 0.18, waveform: "sine" },
+    warning: { frequency: 190, duration: 0.22, waveform: "triangle" },
+    complete: { frequency: 880, duration: 0.3, waveform: "sine" }
+  };
+  const sound = sounds[kind];
+  if (!sound) return;
+
+  const now = audioSystem.context.currentTime;
+  const oscillator = audioSystem.context.createOscillator();
+  const envelope = audioSystem.context.createGain();
+  oscillator.type = sound.waveform;
+  oscillator.frequency.setValueAtTime(sound.frequency, now);
+  envelope.gain.setValueAtTime(0.0001, now);
+  envelope.gain.exponentialRampToValueAtTime(0.08, now + 0.015);
+  envelope.gain.exponentialRampToValueAtTime(0.0001, now + sound.duration);
+  oscillator.connect(envelope);
+  envelope.connect(audioSystem.masterGain);
+  oscillator.start(now);
+  oscillator.stop(now + sound.duration + 0.02);
+}
+
+function getMenuOptions() {
+  const audioLabel = audioSystem.available
+    ? `AUDIO: ${audioSystem.muted ? "OFF" : "ON"} (U)`
+    : "AUDIO UNAVAILABLE";
+
+  if (menuSystem.screen === "mainMenu") {
+    return [
+      { label: "START GAME", action: "startGame" },
+      { label: "INSTRUCTIONS", action: "instructions" },
+      { label: "CREDITS", action: "credits" },
+      { label: audioLabel, action: "toggleAudio" }
+    ];
+  }
+  if (menuSystem.screen === "pause") {
+    return [
+      { label: "RESUME", action: "resume" },
+      { label: "RESTART MISSION", action: "restartMission" },
+      { label: "MAIN MENU", action: "mainMenu" },
+      { label: audioLabel, action: "toggleAudio" }
+    ];
+  }
+  return [{ label: "BACK TO MENU", action: "back" }];
+}
+
+function setMenuScreen(screen) {
+  if (menuSystem.screen === screen) return;
+  menuSystem.screen = screen;
+  menuSystem.selectedIndex = 0;
+  menuSystem.hoveredIndex = -1;
+  menuSystem.transitionTimer = 0;
+  canvas.style.cursor = "default";
+}
+
+function startGameFromMenu() {
+  setMenuScreen("gameplay");
+  menuSystem.campaignStarted = true;
+
+  if (gameState.gameStatus === "gameOver") {
+    resetPlayerStatus(true);
+  }
+  if (cutsceneSystem.playedScenes.has("opening:1")) return;
+  queueCutscene("opening", 1);
+}
+
+function restartCurrentMission() {
+  setMenuScreen("gameplay");
+  menuSystem.campaignStarted = true;
+  clearKeys();
+  resetPlayerStatus(true);
+}
+
+function activateMenuOption(index) {
+  const option = getMenuOptions()[index];
+  if (!option) return;
+
+  if (option.action !== "toggleAudio") playGameSound("select");
+  if (option.action === "startGame") {
+    startGameFromMenu();
+  } else if (option.action === "instructions") {
+    setMenuScreen("instructions");
+  } else if (option.action === "credits") {
+    setMenuScreen("credits");
+  } else if (option.action === "resume") {
+    setMenuScreen("gameplay");
+    clearKeys();
+  } else if (option.action === "restartMission") {
+    restartCurrentMission();
+  } else if (option.action === "mainMenu" || option.action === "back") {
+    setMenuScreen("mainMenu");
+    clearKeys();
+  } else if (option.action === "toggleAudio") {
+    toggleAudio();
+  }
+}
+
+function handleMenuKey(event) {
+  const options = getMenuOptions();
+  if (
+    event.key === "ArrowDown" ||
+    event.key === "ArrowUp" ||
+    event.key === "w" ||
+    event.key === "W" ||
+    event.key === "s" ||
+    event.key === "S"
+  ) {
+    event.preventDefault();
+    const movingDown =
+      event.key === "ArrowDown" || event.key === "s" || event.key === "S";
+    const direction = movingDown ? 1 : -1;
+    menuSystem.selectedIndex =
+      (menuSystem.selectedIndex + direction + options.length) % options.length;
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    activateMenuOption(menuSystem.selectedIndex);
+  }
+}
+
+function drawMenuButton(label, index, x, y, width, height) {
+  const selected = index === menuSystem.selectedIndex ||
+    index === menuSystem.hoveredIndex;
+  const pulse = 0.5 + 0.5 * Math.sin(menuSystem.animationTime * 4);
+  ctx.save();
+  ctx.shadowColor = selected ? "rgba(0, 229, 255, 0.45)" : "transparent";
+  ctx.shadowBlur = selected ? 8 + pulse * 5 : 0;
+  ctx.fillStyle = selected ? "rgba(20, 77, 99, 0.92)" : "rgba(7, 27, 44, 0.9)";
+  ctx.strokeStyle = selected
+    ? `rgba(97, 230, 255, ${0.72 + pulse * 0.25})`
+    : "rgba(73, 139, 162, 0.55)";
+  ctx.lineWidth = selected ? 1.5 : 1;
+  drawRoundedRectPath(x, y, width, height, 5);
+  ctx.fill();
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+  ctx.font = selected
+    ? 'bold 10px Consolas, "Courier New", monospace'
+    : '9px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = selected ? "#e4fbff" : "#b8d7e3";
+  ctx.fillText(label, x + width / 2, y + height / 2);
+  ctx.restore();
+}
+
+function drawMenuScreen() {
+  const screen = menuSystem.screen;
+  const panel = screen === "instructions"
+    ? { x: 190, y: 58, width: 520, height: 434 }
+    : screen === "credits"
+      ? { x: 230, y: 90, width: 440, height: 370 }
+      : { x: 255, y: 64, width: 390, height: 430 };
+
+  menuSystem.buttonRects = [];
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, menuSystem.transitionTimer / 0.24);
+  ctx.fillStyle = "rgba(1, 8, 18, 0.72)";
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  const glow = ctx.createRadialGradient(450, 260, 20, 450, 260, 440);
+  glow.addColorStop(0, `rgba(13, 111, 143, ${0.18 + Math.sin(menuSystem.animationTime * 1.5) * 0.025})`);
+  glow.addColorStop(1, "rgba(2, 10, 22, 0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  ctx.fillStyle = "rgba(3, 17, 32, 0.96)";
+  ctx.strokeStyle = "rgba(54, 185, 218, 0.82)";
+  ctx.lineWidth = 1.5;
+  drawRoundedRectPath(panel.x, panel.y, panel.width, panel.height, 10);
+  ctx.fill();
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(92, 176, 202, 0.2)";
+  drawRoundedRectPath(panel.x + 7, panel.y + 7, panel.width - 14, panel.height - 14, 7);
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  if (screen === "mainMenu") {
+    ctx.font = 'bold 20px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#e3f9ff";
+    ctx.shadowColor = "rgba(0, 229, 255, 0.65)";
+    ctx.shadowBlur = 14;
+    ctx.fillText("DYNAMIC PERISCOPE", 450, 143);
+    ctx.shadowBlur = 0;
+    ctx.font = '8px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#8ab8ca";
+    ctx.fillText("SUB-AQUATIC HYDROELECTRIC FACILITY // SECTOR 01", 450, 174);
+    ctx.fillStyle = "#65d9ee";
+    ctx.fillText(
+      menuSystem.campaignStarted
+        ? `CAMPAIGN // MISSION ${gameState.currentLevel} OF ${TOTAL_LEVELS}`
+        : "A STEALTH, SYSTEMS, AND SURVIVAL MISSION",
+      450,
+      198
+    );
+  } else if (screen === "pause") {
+    ctx.font = 'bold 19px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#e3f9ff";
+    ctx.fillText("MISSION PAUSED", 450, 188);
+    ctx.font = '8px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#8ab8ca";
+    ctx.fillText("SYSTEMS AND HAZARDS ARE ON HOLD", 450, 214);
+  } else if (screen === "instructions") {
+    ctx.font = 'bold 17px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#e3f9ff";
+    ctx.fillText("FIELD INSTRUCTIONS", 450, 103);
+    const instructions = [
+      "MOVE  //  WASD OR ARROW KEYS",
+      "E  //  Rotate prisms; interact with nodes, gates, generators",
+      "Q  //  Sonar pulse                 M  //  Toggle mini-map",
+      "OBJECTIVES  //  Follow the map marker and mission HUD",
+      "GATES  //  E operates gates when power and pressure allow",
+      "BOSS  //  Evade warned waves; route prism light and power",
+      "ESC  //  Pause       C  //  Skip cutscene       U  //  Mute"
+    ];
+    ctx.font = '8px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#c0dce8";
+    instructions.forEach((line, index) => {
+      ctx.fillText(line, 450, 162 + index * 31);
+    });
+  } else {
+    ctx.font = 'bold 18px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#e3f9ff";
+    ctx.fillText("CREDITS", 450, 178);
+    ctx.font = '9px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#c0dce8";
+    ctx.fillText("An underwater systems, stealth, and turbine adventure.", 450, 236);
+    ctx.fillText("Built with Vanilla JavaScript, HTML5 Canvas, and CSS.", 450, 263);
+    ctx.fillText("No external game libraries.", 450, 290);
+  }
+
+  const options = getMenuOptions();
+  const buttonWidth = screen === "instructions" || screen === "credits" ? 190 : 252;
+  const buttonHeight = 34;
+  const gap = 10;
+  let firstButtonY;
+  if (screen === "mainMenu") firstButtonY = 229;
+  else if (screen === "pause") firstButtonY = 248;
+  else if (screen === "instructions") firstButtonY = 414;
+  else firstButtonY = 348;
+  if (screen === "pause") {
+    firstButtonY = 245;
+  }
+
+  options.forEach((option, index) => {
+    const x = (CANVAS_WIDTH - buttonWidth) / 2;
+    const y = firstButtonY + index * (buttonHeight + gap);
+    menuSystem.buttonRects.push({
+      x,
+      y,
+      width: buttonWidth,
+      height: buttonHeight,
+      index
+    });
+    drawMenuButton(option.label, index, x, y, buttonWidth, buttonHeight);
+  });
+
+  ctx.font = '7px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#7da5b7";
+  ctx.textAlign = "center";
+  ctx.fillText(
+    screen === "pause"
+      ? "ESC RESUME  //  ARROWS SELECT  //  ENTER CONFIRM"
+      : "ARROWS SELECT  //  ENTER CONFIRM  //  CLICK A BUTTON",
+    450,
+    panel.y + panel.height - 20
+  );
+  ctx.restore();
+}
+
+function getCanvasPointerPosition(event) {
+  const bounds = canvas.getBoundingClientRect();
+  return {
+    x: (event.clientX - bounds.left) * canvas.width / bounds.width,
+    y: (event.clientY - bounds.top) * canvas.height / bounds.height
+  };
+}
+
+function handleMenuPointerDown(event) {
+  if (event.target !== canvas || menuSystem.screen === "gameplay") return;
+  const point = getCanvasPointerPosition(event);
+  const button = menuSystem.buttonRects.find(
+    (rect) =>
+      point.x >= rect.x &&
+      point.x <= rect.x + rect.width &&
+      point.y >= rect.y &&
+      point.y <= rect.y + rect.height
+  );
+  if (button) {
+    menuSystem.selectedIndex = button.index;
+    activateMenuOption(button.index);
+  }
+}
+
 window.addEventListener(
   "keydown",
   (event) => {
@@ -1308,6 +1680,38 @@ window.addEventListener(
         event.preventDefault();
         skipCutscene();
       }
+      return;
+    }
+
+    if (event.key === "Escape") {
+      if (
+        menuSystem.screen === "gameplay" &&
+        gameState.gameStatus !== "gameOver" &&
+        gameState.gameStatus !== "levelComplete" &&
+        gameState.gameStatus !== "campaignComplete"
+      ) {
+        setMenuScreen("pause");
+        clearKeys();
+      } else if (menuSystem.screen === "pause") {
+        setMenuScreen("gameplay");
+        clearKeys();
+      } else if (
+        menuSystem.screen === "instructions" ||
+        menuSystem.screen === "credits"
+      ) {
+        setMenuScreen("mainMenu");
+      }
+      event.preventDefault();
+      return;
+    }
+
+    if (event.key === "u" || event.key === "U" || event.code === "KeyU") {
+      if (!event.repeat) toggleAudio();
+      return;
+    }
+
+    if (menuSystem.screen !== "gameplay") {
+      handleMenuKey(event);
       return;
     }
 
@@ -1562,6 +1966,7 @@ function tryActivateNearbyPowerNode() {
 
 function tryInteractWithNearest() {
   if (!nearbyInteraction) return;
+  playGameSound("interact");
   if (nearbyInteraction.type === "generator") {
     toggleEmergencyGenerator(nearbyInteraction.index);
   } else if (nearbyInteraction.type === "power") {
@@ -2040,12 +2445,32 @@ window.addEventListener("DOMContentLoaded", () => {
   }
 });
 
-window.addEventListener("pointerdown", () => {
+window.addEventListener("pointerdown", (event) => {
   try {
     window.focus();
   } catch (_) {
     // Ignore focus errors in restricted environments
   }
+  handleMenuPointerDown(event);
+});
+
+canvas.addEventListener("pointermove", (event) => {
+  if (menuSystem.screen === "gameplay") {
+    menuSystem.hoveredIndex = -1;
+    canvas.style.cursor = "default";
+    return;
+  }
+
+  const point = getCanvasPointerPosition(event);
+  const hoveredButton = menuSystem.buttonRects.findIndex(
+    (rect) =>
+      point.x >= rect.x &&
+      point.x <= rect.x + rect.width &&
+      point.y >= rect.y &&
+      point.y <= rect.y + rect.height
+  );
+  menuSystem.hoveredIndex = hoveredButton;
+  canvas.style.cursor = hoveredButton >= 0 ? "pointer" : "default";
 });
 
 // Collision helper: checks circle against facility corridor walls
@@ -2075,7 +2500,7 @@ function isCollidingWithWalls(cx, cy, radius) {
   return false;
 }
 
-function resetPlayerStatus() {
+function resetPlayerStatus(resetMissionLayout = false) {
   const wasLevelComplete = gameState.gameStatus === "levelComplete";
   const wasCampaignComplete = gameState.gameStatus === "campaignComplete";
 
@@ -2099,7 +2524,12 @@ function resetPlayerStatus() {
 
   player.x = START_PAD.x;
   player.y = START_PAD.y;
-  if (!wasLevelComplete && gameState.gameStatus === "gameOver" && gameState.checkpointsReached > 0) {
+  if (
+    !resetMissionLayout &&
+    !wasLevelComplete &&
+    gameState.gameStatus === "gameOver" &&
+    gameState.checkpointsReached > 0
+  ) {
     const checkpoint = CHECKPOINTS[gameState.checkpointsReached - 1];
     player.x = checkpoint.x;
     player.y = checkpoint.y;
@@ -2157,7 +2587,7 @@ function resetPlayerStatus() {
   torqueSystem.pulsePhase = 0;
   clearKeys();
 
-  if (wasLevelComplete || wasCampaignComplete) {
+  if (wasLevelComplete || wasCampaignComplete || resetMissionLayout) {
     gameState.checkpointsReached = 0;
     checkpointFeedbackTimer = 0;
     PRISMS[0].orientation = 1;
@@ -2177,6 +2607,24 @@ function resetPlayerStatus() {
     puzzleState.activationFeedback = 0;
     gameState.score = 0;
     updateEnergyBeam();
+  }
+  if (resetMissionLayout) {
+    const level = LEVEL_CONFIGS[gameState.currentLevel - 1];
+    for (const sentry of SENTRIES) {
+      sentry.progress = sentry.initialProgress;
+      sentry.direction = sentry.initialDirection;
+      sentry.speed = sentry.baseSpeed * level.sentrySpeed;
+      sentry.detectionRadius = level.detection;
+      const segmentX = sentry.endX - sentry.startX;
+      const segmentY = sentry.endY - sentry.startY;
+      const segmentLength = Math.hypot(segmentX, segmentY);
+      const progressRatio = segmentLength > 0 ? sentry.progress / segmentLength : 0;
+      sentry.x = sentry.startX + segmentX * progressRatio;
+      sentry.y = sentry.startY + segmentY * progressRatio;
+      sentry.angle = Math.atan2(segmentY * sentry.direction, segmentX * sentry.direction);
+      sentry.playerDetected = false;
+    }
+    sentryAlertActive = false;
   }
   resetMissionPerformance();
   resetBossChallenge();
@@ -2474,6 +2922,7 @@ function finalizeMissionPerformance() {
   missionPerformance.result = record;
   missionPerformance.objectivesCompleted = objectivesCompleted;
   missionPerformance.checkpointsReached = gameState.checkpointsReached;
+  playGameSound("complete");
 }
 
 function resetMissionPerformance() {
@@ -2549,6 +2998,7 @@ function stabilizeBossCore() {
   bossChallenge.shockwavePhase = "idle";
   bossChallenge.shockwaveRadius = 0;
   setBossMessage("CORE STABILIZED // EXIT GATE UNLOCKED", 5);
+  playGameSound("objective");
   gameState.missionObjective = "Reach the exit gate";
 }
 
@@ -2768,6 +3218,11 @@ function updateNavigationMap(deltaTime) {
 
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
+  if (menuSystem.screen !== "gameplay") {
+    menuSystem.animationTime += deltaTime;
+    menuSystem.transitionTimer = Math.min(0.24, menuSystem.transitionTimer + deltaTime);
+    return;
+  }
   if (cutsceneSystem.active) {
     updateCutscene(deltaTime);
     return;
@@ -5933,7 +6388,9 @@ function draw() {
   drawBossHUD();
   drawMiniMap();
   drawMissionSummary();
-  if (cutsceneSystem.active) {
+  if (menuSystem.screen !== "gameplay") {
+    drawMenuScreen();
+  } else if (cutsceneSystem.active) {
     drawCutscene();
   } else if (
     gameState.gameStatus !== "levelComplete" &&
