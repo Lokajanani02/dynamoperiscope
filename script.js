@@ -31,6 +31,25 @@ const gameState = {
   campaignCompleted: false
 };
 
+const CUTSCENE_DURATIONS = {
+  opening: 8.5,
+  missionTransition: 4.8,
+  bossIntro: 6.5
+};
+
+const cutsceneSystem = {
+  active: true,
+  scene: "opening",
+  level: 1,
+  elapsed: 0,
+  duration: CUTSCENE_DURATIONS.opening,
+  queue: [],
+  playedScenes: new Set(["opening:1"]),
+  storyMessage: "",
+  storyMessageType: "info",
+  storyMessageTimer: 0
+};
+
 const missionPerformance = {
   elapsedSeconds: 0,
   objectivesCompleted: 0,
@@ -190,6 +209,8 @@ const bossChallenge = {
   pulseTime: 0,
   shockwavePhase: "idle",
   shockwaveTimer: 0,
+  shockwaveCount: 0,
+  shockwaveSpeed: TURBINE_CORE_BOSS.shockwaveSpeed,
   shockwaveRadius: 0,
   shockwaveHit: false,
   message: "",
@@ -921,6 +942,16 @@ function getSonarTargets(originX = player.x, originY = player.y) {
       directionLabel: getCurrentFlowVector(zone, originX, originY).label
     });
   }
+  if (bossChallenge.active && gameState.currentLevel === TOTAL_LEVELS) {
+    targets.push({
+      id: "turbine-core-boss",
+      type: "boss",
+      entity: TURBINE_CORE_BOSS,
+      x: TURBINE_CORE_BOSS.x,
+      y: TURBINE_CORE_BOSS.y,
+      radius: TURBINE_CORE_BOSS.radius
+    });
+  }
 
   return targets;
 }
@@ -1017,9 +1048,252 @@ function updateSonar(deltaTime) {
   }
 }
 
+function getCutsceneCopy() {
+  if (cutsceneSystem.scene === "opening") {
+    return {
+      eyebrow: "DISTRESS SIGNAL // SECTOR 01",
+      title: "THE SILENT FACILITY",
+      lines: [
+        "An underwater hydroelectric facility has gone dark after a systems failure.",
+        "Investigate the damage, restore the plant, and find a safe route out."
+      ],
+      accent: "#67e4ff"
+    };
+  }
+
+  if (cutsceneSystem.scene === "bossIntro") {
+    return {
+      eyebrow: "COMMAND TURBINE // CRITICAL",
+      title: "TURBINE CORE ACTIVATING",
+      lines: [
+        "Rotating mechanisms online. Pressure surges detected.",
+        "Align the prism light path and route power to stabilize the core."
+      ],
+      accent: "#ffca65"
+    };
+  }
+
+  const mission = LEVEL_OBJECTIVES[cutsceneSystem.level - 1] || LEVEL_OBJECTIVES[0];
+  const primaryObjective =
+    mission.objectives.find((objective) => objective.id === "prisms") ||
+    mission.objectives[0];
+  return {
+    eyebrow: `CAMPAIGN UPDATE // MISSION ${cutsceneSystem.level} OF ${TOTAL_LEVELS}`,
+    title: mission.name,
+    lines: [
+      `PRIMARY OBJECTIVE: ${primaryObjective.label.toUpperCase()}.`,
+      "Restore facility systems and locate a safe route through the sector."
+    ],
+    accent: "#67e4ff"
+  };
+}
+
+function beginCutscene(scene, level) {
+  cutsceneSystem.active = true;
+  cutsceneSystem.scene = scene;
+  cutsceneSystem.level = level;
+  cutsceneSystem.elapsed = 0;
+  cutsceneSystem.duration = CUTSCENE_DURATIONS[scene];
+  cutsceneSystem.storyMessageTimer = 0;
+}
+
+function queueCutscene(scene, level = gameState.currentLevel) {
+  const sceneKey = `${scene}:${level}`;
+  if (cutsceneSystem.playedScenes.has(sceneKey)) return;
+  cutsceneSystem.playedScenes.add(sceneKey);
+
+  const queuedScene = { scene, level };
+  if (cutsceneSystem.active) {
+    cutsceneSystem.queue.push(queuedScene);
+  } else {
+    beginCutscene(scene, level);
+  }
+}
+
+function finishCutscene() {
+  const nextScene = cutsceneSystem.queue.shift();
+  if (nextScene) {
+    beginCutscene(nextScene.scene, nextScene.level);
+    return;
+  }
+
+  cutsceneSystem.active = false;
+  cutsceneSystem.scene = null;
+  cutsceneSystem.elapsed = 0;
+}
+
+function skipCutscene() {
+  if (cutsceneSystem.active) finishCutscene();
+}
+
+function updateCutscene(deltaTime) {
+  cutsceneSystem.elapsed += deltaTime;
+  if (cutsceneSystem.elapsed >= cutsceneSystem.duration) {
+    finishCutscene();
+  }
+}
+
+function showStoryMessage(message, type = "info", duration = 3.2) {
+  cutsceneSystem.storyMessage = message;
+  cutsceneSystem.storyMessageType = type;
+  cutsceneSystem.storyMessageTimer = duration;
+}
+
+function drawCutsceneCore(alpha) {
+  const centerX = CANVAS_WIDTH / 2;
+  const centerY = 277;
+  const rotation = cutsceneSystem.elapsed * 1.15;
+  const pulse = 0.5 + 0.5 * Math.sin(cutsceneSystem.elapsed * 4);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(centerX, centerY);
+  ctx.rotate(rotation);
+  ctx.strokeStyle = "#ffca65";
+  ctx.fillStyle = "rgba(25, 68, 87, 0.92)";
+  ctx.lineWidth = 2;
+  for (let blade = 0; blade < 8; blade += 1) {
+    ctx.rotate(Math.PI / 4);
+    ctx.beginPath();
+    ctx.moveTo(20, -5);
+    ctx.lineTo(76, -9);
+    ctx.lineTo(88, 0);
+    ctx.lineTo(76, 9);
+    ctx.lineTo(20, 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = `rgba(255, 202, 101, ${0.5 + pulse * 0.45})`;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(centerX, centerY, 48 + pulse * 4, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.fillStyle = "rgba(6, 25, 40, 0.96)";
+  ctx.beginPath();
+  ctx.arc(centerX, centerY, 34, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = `rgba(255, 174, 76, ${0.35 + pulse * 0.55})`;
+  ctx.beginPath();
+  ctx.arc(centerX, centerY, 12 + pulse * 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawCutscene() {
+  if (!cutsceneSystem.active) return;
+
+  const fadeIn = Math.min(1, cutsceneSystem.elapsed / 0.8);
+  const fadeOut = Math.min(1, (cutsceneSystem.duration - cutsceneSystem.elapsed) / 0.8);
+  const alpha = Math.max(0, Math.min(fadeIn, fadeOut));
+  const copy = getCutsceneCopy();
+
+  ctx.save();
+  ctx.fillStyle = `rgba(1, 8, 18, ${0.82 * alpha})`;
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  const light = ctx.createRadialGradient(
+    CANVAS_WIDTH / 2,
+    270,
+    20,
+    CANVAS_WIDTH / 2,
+    270,
+    420
+  );
+  light.addColorStop(0, `rgba(28, 132, 166, ${0.12 * alpha})`);
+  light.addColorStop(1, "rgba(2, 12, 24, 0)");
+  ctx.fillStyle = light;
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+
+  for (let mote = 0; mote < 18; mote += 1) {
+    const x = (mote * 67 + Math.sin(cutsceneSystem.elapsed + mote) * 18) % CANVAS_WIDTH;
+    const rise = (cutsceneSystem.elapsed * (12 + mote % 5) + mote * 37) %
+      (CANVAS_HEIGHT + 20);
+    ctx.globalAlpha = alpha * (0.18 + (mote % 4) * 0.07);
+    ctx.fillStyle = copy.accent;
+    ctx.beginPath();
+    ctx.arc(x, CANVAS_HEIGHT - rise, 1 + mote % 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  if (cutsceneSystem.scene === "bossIntro") {
+    drawCutsceneCore(alpha);
+  }
+
+  ctx.globalAlpha = alpha;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.fillStyle = copy.accent;
+  ctx.fillText(copy.eyebrow, CANVAS_WIDTH / 2, 168);
+  ctx.font = 'bold 25px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#e6f8ff";
+  ctx.shadowColor = copy.accent;
+  ctx.shadowBlur = 14;
+  ctx.fillText(copy.title, CANVAS_WIDTH / 2, cutsceneSystem.scene === "bossIntro" ? 205 : 238);
+  ctx.shadowBlur = 0;
+
+  const textStartY = cutsceneSystem.scene === "bossIntro" ? 354 : 285;
+  ctx.font = '11px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#c5e1ed";
+  copy.lines.forEach((line, index) => {
+    const visibleCharacters = Math.min(
+      line.length,
+      Math.max(0, Math.floor((cutsceneSystem.elapsed - 0.9 - index * 0.7) * 34))
+    );
+    ctx.fillText(line.slice(0, visibleCharacters), CANVAS_WIDTH / 2, textStartY + index * 24);
+  });
+
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#a8cad8";
+  ctx.fillText("PRESS C TO SKIP // OBJECTIVES WILL NOT BE SKIPPED", CANVAS_WIDTH / 2, 496);
+  ctx.restore();
+}
+
+function drawStoryMessage() {
+  if (cutsceneSystem.storyMessageTimer <= 0) return;
+
+  const colors = {
+    info: "#8de4ff",
+    success: "#8effd0",
+    warning: "#ffca65"
+  };
+  const color = colors[cutsceneSystem.storyMessageType] || colors.info;
+  const alpha = Math.min(1, cutsceneSystem.storyMessageTimer * 2);
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = "rgba(3, 14, 28, 0.94)";
+  drawRoundedRectPath(225, 426, 450, 28, 5);
+  ctx.fill();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = color;
+  ctx.fillText(cutsceneSystem.storyMessage, CANVAS_WIDTH / 2, 440);
+  ctx.restore();
+}
+
 window.addEventListener(
   "keydown",
   (event) => {
+    if (cutsceneSystem.active) {
+      if (
+        (event.key === "c" || event.key === "C" || event.code === "KeyC") &&
+        !event.repeat
+      ) {
+        event.preventDefault();
+        skipCutscene();
+      }
+      return;
+    }
+
     if (
       (event.key === "r" || event.key === "R" || event.code === "KeyR") &&
       (gameState.gameStatus === "gameOver" || gameState.gameStatus === "levelComplete" || gameState.gameStatus === "campaignComplete")
@@ -1137,6 +1411,13 @@ function triggerPowerFailure() {
       ? ["POWER FAILURE", "BACKUP POWER ACTIVE"]
       : ["POWER FAILURE", "BACKUP BATTERY LOW"]
   );
+  showStoryMessage(
+    emergencyPowerSystem.backupActive
+      ? "WARNING // FACILITY POWER LOST // BACKUP ACTIVE"
+      : "WARNING // FACILITY POWER LOST // BACKUP LOW",
+    "warning",
+    4
+  );
 }
 
 function updateEmergencyPower(deltaTime) {
@@ -1183,6 +1464,7 @@ function updateEmergencyPower(deltaTime) {
       emergencyPowerSystem.powerRestoredTimer = 4;
       emergencyPowerSystem.failureCountdown = emergencyPowerSystem.nextFailureDelay;
       setPowerFeedback(["POWER RESTORED"]);
+      showStoryMessage("FACILITY POWER RESTORED", "success");
     }
   } else {
     emergencyPowerSystem.powerRestoredTimer = Math.max(
@@ -1256,6 +1538,9 @@ function tryActivateNearbyPowerNode() {
       ? ["POWER NODE ACTIVATED", "CIRCUIT CONNECTED", "POWER RESTORED", "ACCESS UNLOCKED"]
       : ["POWER NODE ACTIVATED"]
   );
+  if (powerSystem.circuitConnected) {
+    showStoryMessage("POWER ROUTED // CIRCUIT CONNECTED", "success");
+  }
 }
 
 function tryInteractWithNearest() {
@@ -2062,6 +2347,8 @@ function getCompletedMissionObjectiveCount() {
         objective.required;
     } else if (objective.id === "power") {
       completed = powerSystem.circuitConnected;
+    } else if (objective.id === "boss") {
+      completed = bossChallenge.victory;
     } else if (objective.id === "gate") {
       const gate = HYDRAULIC_GATES.find((candidate) => candidate.id === objective.required);
       completed = Boolean(gate && gate.state === "open");
@@ -2185,6 +2472,166 @@ function resetMissionPerformance() {
   missionPerformance.result = null;
 }
 
+function resetBossChallenge() {
+  bossChallenge.active = false;
+  bossChallenge.stage = 0;
+  bossChallenge.stageTimer = 0;
+  bossChallenge.stability = 100;
+  bossChallenge.mechanismAngle = 0;
+  bossChallenge.pulseTime = 0;
+  bossChallenge.shockwavePhase = "idle";
+  bossChallenge.shockwaveTimer = 0;
+  bossChallenge.shockwaveCount = 0;
+  bossChallenge.shockwaveSpeed = TURBINE_CORE_BOSS.shockwaveSpeed;
+  bossChallenge.shockwaveRadius = 0;
+  bossChallenge.shockwaveHit = false;
+  bossChallenge.message = "";
+  bossChallenge.messageTimer = 0;
+  bossChallenge.exitBlockedTimer = 0;
+  bossChallenge.victory = false;
+}
+
+function setBossMessage(message, duration = 2.8) {
+  bossChallenge.message = message;
+  bossChallenge.messageTimer = duration;
+}
+
+function enterBossStage(stage) {
+  bossChallenge.stage = stage;
+  bossChallenge.stageTimer = 0;
+  if (stage === 1) {
+    bossChallenge.stability = 100;
+    setBossMessage("STAGE 1 // ROTATING MECHANISMS");
+  } else if (stage === 2) {
+    bossChallenge.stability = 82;
+    bossChallenge.shockwavePhase = "idle";
+    bossChallenge.shockwaveTimer = 1.6;
+    bossChallenge.shockwaveCount = 0;
+    bossChallenge.shockwaveSpeed = TURBINE_CORE_BOSS.shockwaveSpeed;
+    setBossMessage("STAGE 2 // PRESSURE SURGES");
+  } else {
+    bossChallenge.stability = 55;
+    bossChallenge.shockwavePhase = "idle";
+    bossChallenge.shockwaveTimer = 0;
+    setBossMessage("STAGE 3 // STABILIZE THE CORE");
+  }
+}
+
+function startBossChallenge() {
+  if (bossChallenge.active || bossChallenge.victory) return;
+  bossChallenge.active = true;
+  enterBossStage(1);
+}
+
+function stabilizeBossCore() {
+  if (bossChallenge.victory || bossChallenge.stage !== 3) return;
+  if (!puzzleState.safeCorridorActive || !powerSystem.circuitConnected) return;
+
+  bossChallenge.victory = true;
+  bossChallenge.stability = 100;
+  bossChallenge.shockwavePhase = "idle";
+  bossChallenge.shockwaveRadius = 0;
+  setBossMessage("CORE STABILIZED // EXIT GATE UNLOCKED", 5);
+  gameState.missionObjective = "Reach the exit gate";
+}
+
+function updateBossShockwave(deltaTime) {
+  if (bossChallenge.shockwavePhase === "idle") {
+    bossChallenge.shockwaveTimer -= deltaTime;
+    if (bossChallenge.shockwaveTimer <= 0) {
+      bossChallenge.shockwavePhase = "warning";
+      bossChallenge.shockwaveTimer = 1.5;
+      setBossMessage("PRESSURE SHOCKWAVE // MOVE CLEAR", 1.5);
+    }
+    return;
+  }
+
+  if (bossChallenge.shockwavePhase === "warning") {
+    bossChallenge.shockwaveTimer -= deltaTime;
+    if (bossChallenge.shockwaveTimer <= 0) {
+      bossChallenge.shockwavePhase = "active";
+      bossChallenge.shockwaveCount += 1;
+      bossChallenge.shockwaveSpeed =
+        TURBINE_CORE_BOSS.shockwaveSpeed +
+        (bossChallenge.shockwaveCount % 3) * 35;
+      bossChallenge.shockwaveRadius = 0;
+      bossChallenge.shockwaveHit = false;
+    }
+    return;
+  }
+
+  bossChallenge.shockwaveRadius += bossChallenge.shockwaveSpeed * deltaTime;
+  const playerDistance = Math.hypot(
+    player.x - TURBINE_CORE_BOSS.x,
+    player.y - TURBINE_CORE_BOSS.y
+  );
+  if (
+    !bossChallenge.shockwaveHit &&
+    Math.abs(playerDistance - bossChallenge.shockwaveRadius) <= player.radius + 8
+  ) {
+    bossChallenge.shockwaveHit = true;
+    const inPressureSafeZone = PRESSURE_SAFE_ZONES.some(
+      (zone) => Math.hypot(player.x - zone.x, player.y - zone.y) <= zone.radius
+    );
+    applyPlayerDamage(inPressureSafeZone ? 10 : 15);
+  }
+
+  if (bossChallenge.shockwaveRadius >= TURBINE_CORE_BOSS.shockwaveMaxRadius) {
+    bossChallenge.shockwavePhase = "idle";
+    bossChallenge.shockwaveTimer =
+      1.35 + (bossChallenge.shockwaveCount % 2) * 0.45;
+    bossChallenge.shockwaveRadius = 0;
+    bossChallenge.shockwaveHit = false;
+  }
+}
+
+function updateBossChallenge(deltaTime) {
+  if (gameState.currentLevel !== TOTAL_LEVELS) return;
+  if (
+    gameState.gameStatus === "gameOver" ||
+    gameState.gameStatus === "levelComplete" ||
+    gameState.gameStatus === "campaignComplete"
+  ) {
+    return;
+  }
+
+  if (!bossChallenge.active && !bossChallenge.victory) {
+    startBossChallenge();
+  }
+  if (!bossChallenge.active) return;
+
+  bossChallenge.pulseTime += deltaTime;
+  bossChallenge.mechanismAngle += deltaTime * (bossChallenge.stage === 2 ? 1.7 : 0.9);
+  bossChallenge.messageTimer = Math.max(0, bossChallenge.messageTimer - deltaTime);
+  bossChallenge.exitBlockedTimer = Math.max(0, bossChallenge.exitBlockedTimer - deltaTime);
+
+  if (bossChallenge.victory) return;
+
+  bossChallenge.stageTimer += deltaTime;
+  if (bossChallenge.stage === 1) {
+    const stageProgress = Math.min(1, bossChallenge.stageTimer / TURBINE_CORE_BOSS.stageOneDuration);
+    bossChallenge.stability = 100 - stageProgress * 18;
+    if (bossChallenge.stageTimer >= TURBINE_CORE_BOSS.stageOneDuration) {
+      enterBossStage(2);
+    }
+  } else if (bossChallenge.stage === 2) {
+    const stageProgress = Math.min(1, bossChallenge.stageTimer / TURBINE_CORE_BOSS.stageTwoDuration);
+    bossChallenge.stability = 82 - stageProgress * 27;
+    updateBossShockwave(deltaTime);
+    if (bossChallenge.stageTimer >= TURBINE_CORE_BOSS.stageTwoDuration) {
+      enterBossStage(3);
+    }
+  } else if (bossChallenge.stage === 3) {
+    const lightRouted = puzzleState.safeCorridorActive;
+    const powerRouted = powerSystem.circuitConnected;
+    bossChallenge.stability =
+      55 + (lightRouted ? 25 : 0) + (powerRouted ? 20 : 0);
+    if (lightRouted && powerRouted) {
+      stabilizeBossCore();
+    }
+  }
+}
+
 function getCurrentNavigationObjective() {
   const levelObjectives = LEVEL_OBJECTIVES[gameState.currentLevel - 1];
   if (!levelObjectives) return null;
@@ -2233,6 +2680,15 @@ function getCurrentNavigationObjective() {
           y: node.y
         };
       }
+    }
+
+    if (objective.id === "boss" && !bossChallenge.victory) {
+      return {
+        id: "boss:turbine-core",
+        shortLabel: "STABILIZE CORE",
+        x: TURBINE_CORE_BOSS.x,
+        y: TURBINE_CORE_BOSS.y
+      };
     }
 
     if (objective.id === "gate") {
@@ -2295,6 +2751,15 @@ function updateNavigationMap(deltaTime) {
 
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
+  if (cutsceneSystem.active) {
+    updateCutscene(deltaTime);
+    return;
+  }
+  cutsceneSystem.storyMessageTimer = Math.max(
+    0,
+    cutsceneSystem.storyMessageTimer - deltaTime
+  );
+
   ambientTime += deltaTime;
   updateInterference(deltaTime);
   updateSonar(deltaTime);
@@ -2411,6 +2876,7 @@ function update(deltaTime) {
 
   // Update patrolling robotic sentries, detection, and health collision
   updateSentries(deltaTime);
+  updateBossChallenge(deltaTime);
   updateMissionPerformance(deltaTime);
 
   // Update prism interaction proximity, receiver glow, and exit gate activation
@@ -2529,6 +2995,10 @@ function updatePuzzleSystem(deltaTime) {
     gameState.checkpointsReached += 1;
     checkpointFeedbackTimer = 2.2;
     gameState.score += 50;
+    showStoryMessage(
+      `${nextCheckpoint.id} CHECKPOINT REACHED`,
+      "success"
+    );
   }
 
   for (const prism of PRISMS) {
@@ -2553,8 +3023,19 @@ function updatePuzzleSystem(deltaTime) {
     EXIT_GATE.pulse += deltaTime * 3.5;
 
     const exitDist = Math.hypot(player.x - EXIT_GATE.x, player.y - EXIT_GATE.y);
+    const bossRequirementMet =
+      gameState.currentLevel !== TOTAL_LEVELS || bossChallenge.victory;
     if (
       exitDist <= EXIT_GATE.radius &&
+      !bossRequirementMet &&
+      bossChallenge.exitBlockedTimer <= 0
+    ) {
+      bossChallenge.exitBlockedTimer = 2;
+      setBossMessage("STABILIZE THE CORE BEFORE EXITING", 2);
+    }
+    if (
+      exitDist <= EXIT_GATE.radius &&
+      bossRequirementMet &&
       gameState.gameStatus !== "gameOver" &&
       gameState.gameStatus !== "levelComplete" &&
       gameState.gameStatus !== "campaignComplete"
@@ -2563,6 +3044,19 @@ function updatePuzzleSystem(deltaTime) {
       finalizeMissionPerformance();
     }
   }
+}
+
+function applyPlayerDamage(amount) {
+  if (player.damageCooldown > 0 || gameState.playerHealth <= 0) return false;
+
+  gameState.playerHealth = Math.max(0, gameState.playerHealth - amount);
+  player.damageCooldown = 1;
+  player.hitFlashTimer = 0.35;
+
+  if (gameState.playerHealth === 0) {
+    gameState.gameStatus = "gameOver";
+  }
+  return true;
 }
 
 function updateSentries(deltaTime) {
@@ -2620,18 +3114,8 @@ function updateSentries(deltaTime) {
     }
 
     // Sentry-player physical collision -> reduce playerHealth with brief cooldown
-    if (
-      dist <= player.radius + sentry.radius &&
-      player.damageCooldown <= 0 &&
-      gameState.playerHealth > 0
-    ) {
-      gameState.playerHealth = Math.max(0, gameState.playerHealth - 20);
-      player.damageCooldown = 1.0;
-      player.hitFlashTimer = 0.35;
-
-      if (gameState.playerHealth === 0) {
-        gameState.gameStatus = "gameOver";
-      }
+    if (dist <= player.radius + sentry.radius) {
+      applyPlayerDamage(20);
     }
   }
 
@@ -4222,6 +4706,105 @@ function drawCurrentZones() {
   }
 }
 
+function drawTurbineCoreBoss() {
+  if (!bossChallenge.active || gameState.currentLevel !== TOTAL_LEVELS) return;
+
+  const { x, y, radius, rotorRadius } = TURBINE_CORE_BOSS;
+  const pulse = 0.5 + 0.5 * Math.sin(bossChallenge.pulseTime * 3);
+  const coreColor = bossChallenge.victory
+    ? "#8effd0"
+    : bossChallenge.stage === 3
+      ? "#a5ffca"
+      : bossChallenge.stage === 2
+        ? "#ffb75e"
+        : "#5ddcff";
+
+  ctx.save();
+  ctx.globalAlpha = 0.18 + pulse * 0.12;
+  const glow = ctx.createRadialGradient(x, y, radius * 0.35, x, y, rotorRadius + 26);
+  glow.addColorStop(0, coreColor);
+  glow.addColorStop(1, "rgba(10, 34, 52, 0)");
+  ctx.fillStyle = glow;
+  ctx.beginPath();
+  ctx.arc(x, y, rotorRadius + 26, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.globalAlpha = 0.78;
+  ctx.strokeStyle = coreColor;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(x, y, rotorRadius + 7 + pulse * 2, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(177, 229, 244, 0.55)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(x, y, rotorRadius - 5, 0, Math.PI * 2);
+  ctx.stroke();
+
+  ctx.translate(x, y);
+  ctx.rotate(bossChallenge.mechanismAngle);
+  ctx.strokeStyle = coreColor;
+  ctx.fillStyle = "rgba(20, 54, 72, 0.92)";
+  ctx.lineWidth = 2;
+  for (let blade = 0; blade < 8; blade += 1) {
+    ctx.rotate(Math.PI / 4);
+    ctx.beginPath();
+    ctx.moveTo(radius * 0.42, -5);
+    ctx.lineTo(rotorRadius - 4, -8);
+    ctx.lineTo(rotorRadius + 2, 0);
+    ctx.lineTo(rotorRadius - 4, 8);
+    ctx.lineTo(radius * 0.42, 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  ctx.save();
+  ctx.fillStyle = "rgba(5, 22, 36, 0.96)";
+  ctx.strokeStyle = coreColor;
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(x, y, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = `rgba(94, 220, 255, ${0.22 + pulse * 0.22})`;
+  ctx.beginPath();
+  ctx.arc(x, y, radius * 0.68, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(198, 239, 248, 0.72)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(x, y, radius * 0.38, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(x, y, 5 + pulse * 2, 0, Math.PI * 2);
+  ctx.fillStyle = coreColor;
+  ctx.fill();
+
+  if (bossChallenge.shockwavePhase === "warning") {
+    ctx.globalAlpha = 0.35 + pulse * 0.3;
+    ctx.strokeStyle = "#ffcf70";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([7, 6]);
+    ctx.beginPath();
+    ctx.arc(x, y, 122, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+  } else if (bossChallenge.shockwavePhase === "active") {
+    ctx.globalAlpha = Math.max(
+      0.18,
+      1 - bossChallenge.shockwaveRadius / TURBINE_CORE_BOSS.shockwaveMaxRadius
+    );
+    ctx.strokeStyle = "#ffb75e";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(x, y, bossChallenge.shockwaveRadius, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 function drawSonarEffects() {
   ctx.save();
 
@@ -4281,6 +4864,17 @@ function drawSonarEffects() {
       const wall = detection.entity;
       ctx.fillRect(wall.x, wall.y, wall.w, wall.h);
       ctx.strokeRect(wall.x - 3, wall.y - 3, wall.w + 6, wall.h + 6);
+    } else if (detection.type === "boss") {
+      ctx.strokeStyle = "#ffcf70";
+      ctx.fillStyle = `rgba(255, 160, 64, ${0.12 + pulse * 0.1})`;
+      ctx.beginPath();
+      ctx.arc(position.x, position.y, detection.entity.radius + 10 + pulse * 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#ffe4a8";
+      ctx.fillText("TURBINE CORE", position.x, position.y - detection.entity.radius - 14);
     } else {
       const targetRadius = detection.type === "gate"
         ? Math.max(detection.entity.w, detection.entity.h) / 2
@@ -4674,6 +5268,16 @@ function drawMiniMapSymbol(x, y, type, color) {
     ctx.beginPath();
     ctx.arc(x, y, 0.8, 0, Math.PI * 2);
     ctx.fill();
+  } else if (type === "boss") {
+    ctx.beginPath();
+    ctx.arc(x, y, 4, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x - 3, y - 3);
+    ctx.lineTo(x + 3, y + 3);
+    ctx.moveTo(x + 3, y - 3);
+    ctx.lineTo(x - 3, y + 3);
+    ctx.stroke();
   } else if (type === "objective") {
     ctx.translate(x, y);
     ctx.rotate(Math.PI / 4);
@@ -4815,6 +5419,13 @@ function drawMiniMap() {
       const point = toMap(node.x, node.y);
       drawMiniMapSymbol(point.x, point.y, "power", node.active ? "#82ffd2" : "#b8ecff");
     }
+  }
+  if (
+    bossChallenge.active &&
+    isNavigationAreaExplored(TURBINE_CORE_BOSS.x, TURBINE_CORE_BOSS.y)
+  ) {
+    const point = toMap(TURBINE_CORE_BOSS.x, TURBINE_CORE_BOSS.y);
+    drawMiniMapSymbol(point.x, point.y, "boss", bossChallenge.victory ? "#8effd0" : "#ff9d5c");
   }
 
   if (objective) {
@@ -5155,6 +5766,77 @@ function drawCurrentHUD() {
   ctx.restore();
 }
 
+function getBossStageObjective() {
+  if (bossChallenge.victory) return "OBJECTIVE: REACH THE EXIT GATE";
+  if (bossChallenge.stage === 1) return "OBJECTIVE: SURVIVE THE ROTATING MECHANISMS";
+  if (bossChallenge.stage === 2) return "OBJECTIVE: EVADE THE PRESSURE SHOCKWAVES";
+
+  const lightRouted = puzzleState.safeCorridorActive;
+  const powerRouted = powerSystem.circuitConnected;
+  if (!lightRouted && !powerRouted) return "OBJECTIVE: ALIGN PRISMS + ROUTE POWER";
+  if (!lightRouted) return "OBJECTIVE: ALIGN PRISMS AND ROUTE THE LIGHT";
+  if (!powerRouted) return "OBJECTIVE: ACTIVATE ALL POWER NODES";
+  return "OBJECTIVE: CORE STABILIZING";
+}
+
+function drawBossHUD() {
+  if (!bossChallenge.active || gameState.currentLevel !== TOTAL_LEVELS) return;
+
+  const statusColor = bossChallenge.victory
+    ? "#8effd0"
+    : bossChallenge.stage === 2
+      ? "#ffca65"
+      : bossChallenge.stage === 3
+        ? "#a5ffca"
+        : "#83e6ff";
+
+  ctx.save();
+  ctx.fillStyle = "rgba(3, 14, 28, 0.94)";
+  drawRoundedRectPath(250, 109, 430, 48, 4);
+  ctx.fill();
+  ctx.strokeStyle = statusColor;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = statusColor;
+  ctx.textAlign = "left";
+  ctx.fillText(
+    bossChallenge.victory
+      ? "TURBINE CORE // STABILIZED"
+      : `TURBINE CORE // STAGE ${bossChallenge.stage} OF 3`,
+    260,
+    120
+  );
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#e5f8ff";
+  ctx.fillText(`STABILITY ${Math.round(bossChallenge.stability)}%`, 670, 120);
+  ctx.fillStyle = "rgba(102, 144, 164, 0.45)";
+  drawRoundedRectPath(260, 130, 410, 5, 2);
+  ctx.fill();
+  ctx.fillStyle = statusColor;
+  drawRoundedRectPath(260, 130, 410 * bossChallenge.stability / 100, 5, 2);
+  ctx.fill();
+  ctx.textAlign = "left";
+  ctx.font = '8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#d5edf7";
+  ctx.fillText(getBossStageObjective(), 260, 147);
+
+  if (bossChallenge.messageTimer > 0) {
+    ctx.globalAlpha = Math.min(1, bossChallenge.messageTimer * 2);
+    ctx.fillStyle = "rgba(7, 24, 39, 0.94)";
+    drawRoundedRectPath(302, 164, 346, 21, 4);
+    ctx.fill();
+    ctx.strokeStyle = statusColor;
+    ctx.stroke();
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = statusColor;
+    ctx.fillText(bossChallenge.message, CANVAS_WIDTH / 2, 175);
+  }
+  ctx.restore();
+}
+
 function configureCampaignLevel() {
   const level = LEVEL_CONFIGS[gameState.currentLevel - 1];
   torqueSystem.baseTorque = level.surgeBase;
@@ -5181,6 +5863,10 @@ function advanceCampaignLevel() {
   player.x = START_PAD.x;
   player.y = START_PAD.y;
   gameState.gameStatus = "ready";
+  queueCutscene("missionTransition", gameState.currentLevel);
+  if (gameState.currentLevel === TOTAL_LEVELS) {
+    queueCutscene("bossIntro", gameState.currentLevel);
+  }
 }
 
 // 7. CONTINUOUS GAME LOOP
@@ -5195,6 +5881,7 @@ function draw() {
   for (const chamber of PRESSURE_CHAMBERS) drawPressureChamber(chamber);
   for (const coil of ELECTRICAL_COILS) drawElectricalCoil(coil);
   for (const turbine of TURBINES) drawHydroTurbine(turbine);
+  drawTurbineCoreBoss();
   drawPerimeterBulkheads();
   for (const panel of INDICATOR_PANELS) drawIndicatorPanel(panel);
   for (const light of WARNING_LIGHTS) drawWarningLight(light);
@@ -5226,8 +5913,17 @@ function draw() {
   drawPowerStatusIndicator();
   drawSonarHUD();
   drawCurrentHUD();
+  drawBossHUD();
   drawMiniMap();
   drawMissionSummary();
+  if (cutsceneSystem.active) {
+    drawCutscene();
+  } else if (
+    gameState.gameStatus !== "levelComplete" &&
+    gameState.gameStatus !== "campaignComplete"
+  ) {
+    drawStoryMessage();
+  }
 }
 // Draw gate status banner and HUD integration
 function drawGateStatusBanner() {
