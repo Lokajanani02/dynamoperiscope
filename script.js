@@ -247,6 +247,52 @@ const CHECKPOINTS = [
 
 let checkpointFeedbackTimer = 0;
 
+const SONAR_CONFIG = {
+  range: 320,
+  waveDuration: 1.2,
+  cooldown: 6,
+  energyCost: 40,
+  energyRechargeRate: 10,
+  detectionDuration: 2.5,
+  pathwayRevealDuration: 5
+};
+
+const SONAR_PATHWAYS = [
+  {
+    id: "NAV-01",
+    label: "NORTH SERVICE BYPASS",
+    points: [
+      { x: 110, y: 280 },
+      { x: 150, y: 280 },
+      { x: 150, y: 268 },
+      { x: 270, y: 268 },
+      { x: 330, y: 275 }
+    ]
+  },
+  {
+    id: "NAV-02",
+    label: "LOWER SERVICE ROUTE",
+    points: [
+      { x: 590, y: 275 },
+      { x: 590, y: 345 },
+      { x: 590, y: 414 },
+      { x: 650, y: 435 },
+      { x: 735, y: 464 },
+      { x: 790, y: 464 }
+    ]
+  }
+];
+
+const sonarSystem = {
+  energy: 100,
+  cooldownRemaining: 0,
+  waves: [],
+  detections: [],
+  revealedPathways: [],
+  detectionCount: 0,
+  feedbackTimer: 0
+};
+
 const PRESSURE_ZONES = [
   { id: "TURBINE A PRESSURE FRONT", x: 265, y: 178, w: 84, h: 82, pressure: 78 },
   { id: "CROSSFLOW PRESSURE CHANNEL", x: 548, y: 230, w: 82, h: 148, pressure: 92 },
@@ -326,6 +372,69 @@ const TURBINES = [
   { x: 205, y: 195, radius: 56, speed: 0.95, direction: 1, spinAngle: 0, label: "TURBINE A-01" },
   { x: 695, y: 345, radius: 56, speed: 1.15, direction: -1, spinAngle: 0, label: "TURBINE B-02" }
 ];
+
+const CURRENT_ZONES = [
+  {
+    id: "FLOW-H1",
+    label: "HORIZONTAL FLOW",
+    pattern: "horizontal",
+    x: 375,
+    y: 254,
+    w: 130,
+    h: 40,
+    direction: 1,
+    intensity: 0.42,
+    speed: 1,
+    turbineIndex: 0,
+    turbineInfluence: 0.35
+  },
+  {
+    id: "FLOW-V1",
+    label: "VERTICAL FLOW",
+    pattern: "vertical",
+    x: 552,
+    y: 307,
+    w: 56,
+    h: 82,
+    direction: 1,
+    intensity: 0.55,
+    speed: 1.15,
+    turbineIndex: 1,
+    turbineInfluence: 0.25
+  },
+  {
+    id: "FLOW-R1",
+    label: "ROTATING FLOW",
+    pattern: "rotating",
+    x: 695,
+    y: 345,
+    radius: 84,
+    intensity: 0.45,
+    speed: 0.85,
+    turbineIndex: 1,
+    turbineInfluence: 0.45
+  }
+];
+
+const CURRENT_SAFE_ZONES = [
+  { id: "STARTING BERTH", x: START_PAD.x, y: START_PAD.y, radius: 44 },
+  ...CHECKPOINTS.map((checkpoint) => ({
+    id: checkpoint.id,
+    x: checkpoint.x,
+    y: checkpoint.y,
+    radius: 38
+  }))
+];
+
+const currentSystem = {
+  flowTime: 0,
+  activeZone: null,
+  safeZone: null,
+  vectorX: 0,
+  vectorY: 0,
+  intensity: 0,
+  directionLabel: "CALM"
+};
 
 const PRESSURE_CHAMBERS = [
   { x: 48, y: 376, w: 94, h: 120, label: "PC-01", phase: 0.4 },
@@ -470,6 +579,257 @@ function resolveMovementKey(event) {
   return Object.prototype.hasOwnProperty.call(keys, normalized) ? normalized : null;
 }
 
+function isInsideCurrentZone(zone, x, y) {
+  if (zone.pattern === "rotating") {
+    return Math.hypot(x - zone.x, y - zone.y) <= zone.radius;
+  }
+  return x >= zone.x && x <= zone.x + zone.w && y >= zone.y && y <= zone.y + zone.h;
+}
+
+function getCurrentFlowVector(zone, x, y) {
+  if (zone.pattern === "horizontal") {
+    return {
+      x: zone.direction,
+      y: 0,
+      label: zone.direction > 0 ? "EAST" : "WEST"
+    };
+  }
+  if (zone.pattern === "vertical") {
+    return {
+      x: 0,
+      y: zone.direction,
+      label: zone.direction > 0 ? "SOUTH" : "NORTH"
+    };
+  }
+
+  const turbine = TURBINES[zone.turbineIndex];
+  const rotationDirection = turbine.direction * Math.sign(torqueSystem.spinMultiplier || 1);
+  const offsetX = x - zone.x;
+  const offsetY = y - zone.y;
+  const angle = Math.atan2(offsetY, offsetX) + rotationDirection * Math.PI / 2;
+  return {
+    x: Math.cos(angle),
+    y: Math.sin(angle),
+    label: rotationDirection > 0 ? "ROTATING CLOCKWISE" : "ROTATING COUNTER-CLOCKWISE"
+  };
+}
+
+function getCurrentZoneStrength(zone) {
+  const turbine = TURBINES[zone.turbineIndex];
+  const surgeIntensity = Math.max(
+    0,
+    (torqueSystem.currentTorque - torqueSystem.baseTorque) /
+      (torqueSystem.peakTorque - torqueSystem.baseTorque)
+  );
+  const turbineActivity = turbine
+    ? Math.abs(torqueSystem.spinMultiplier) * (0.25 + surgeIntensity * 0.75)
+    : 0;
+  const turbineBoost = (zone.turbineInfluence || 0) * turbineActivity;
+  return Math.min(1, zone.intensity * (1 + turbineBoost) * (1 - pressureSystem.movementResistance));
+}
+
+function updateCurrentSystem(deltaTime) {
+  currentSystem.flowTime += deltaTime;
+  currentSystem.safeZone = CURRENT_SAFE_ZONES.find(
+    (zone) => Math.hypot(player.x - zone.x, player.y - zone.y) <= zone.radius
+  ) || null;
+
+  if (currentSystem.safeZone) {
+    currentSystem.activeZone = null;
+    currentSystem.vectorX = 0;
+    currentSystem.vectorY = 0;
+    currentSystem.intensity = 0;
+    currentSystem.directionLabel = "CALM";
+    return;
+  }
+
+  currentSystem.activeZone = CURRENT_ZONES.find(
+    (zone) => isInsideCurrentZone(zone, player.x, player.y)
+  ) || null;
+  if (!currentSystem.activeZone) {
+    currentSystem.vectorX = 0;
+    currentSystem.vectorY = 0;
+    currentSystem.intensity = 0;
+    currentSystem.directionLabel = "CALM";
+    return;
+  }
+
+  const flow = getCurrentFlowVector(currentSystem.activeZone, player.x, player.y);
+  currentSystem.vectorX = flow.x;
+  currentSystem.vectorY = flow.y;
+  currentSystem.directionLabel = flow.label;
+  currentSystem.intensity = getCurrentZoneStrength(currentSystem.activeZone);
+}
+
+function activateSonar() {
+  if (
+    gameState.gameStatus === "gameOver" ||
+    gameState.gameStatus === "levelComplete" ||
+    gameState.gameStatus === "campaignComplete" ||
+    sonarSystem.cooldownRemaining > 0 ||
+    sonarSystem.energy < SONAR_CONFIG.energyCost
+  ) {
+    return;
+  }
+
+  sonarSystem.energy -= SONAR_CONFIG.energyCost;
+  sonarSystem.cooldownRemaining = SONAR_CONFIG.cooldown;
+  sonarSystem.detectionCount = 0;
+  sonarSystem.feedbackTimer = SONAR_CONFIG.detectionDuration + 1;
+  sonarSystem.waves.push({
+    x: player.x,
+    y: player.y,
+    age: 0,
+    radius: 0,
+    previousRadius: 0,
+    detectedIds: new Set(),
+    revealedPathIds: new Set()
+  });
+}
+
+function getSonarTargets(originX = player.x, originY = player.y) {
+  const targets = [];
+
+  CORRIDOR_WALLS.forEach((wall, index) => {
+    if (wall.hidden) return;
+    targets.push({
+      id: `obstacle-${index}`,
+      type: "obstacle",
+      entity: wall,
+      x: wall.x + wall.w / 2,
+      y: wall.y + wall.h / 2,
+      radius: Math.hypot(wall.w, wall.h) / 2
+    });
+  });
+
+  for (const sentry of SENTRIES) {
+    targets.push({ id: sentry.id, type: "sentry", entity: sentry, x: sentry.x, y: sentry.y, radius: sentry.radius });
+  }
+  for (const prism of PRISMS) {
+    targets.push({ id: `prism-${prism.id}`, type: "prism", entity: prism, x: prism.x, y: prism.y, radius: prism.radius });
+  }
+  for (const gate of HYDRAULIC_GATES) {
+    targets.push({
+      id: gate.id,
+      type: "gate",
+      entity: gate,
+      x: gate.x + gate.w / 2,
+      y: gate.y + gate.h / 2,
+      radius: Math.hypot(gate.w, gate.h) / 2
+    });
+  }
+  for (const node of POWER_NODES) {
+    targets.push({ id: node.id, type: "power node", entity: node, x: node.x, y: node.y, radius: 15 });
+  }
+  for (const checkpoint of CHECKPOINTS) {
+    targets.push({
+      id: checkpoint.id,
+      type: "checkpoint",
+      entity: checkpoint,
+      x: checkpoint.x,
+      y: checkpoint.y,
+      radius: checkpoint.radius
+    });
+  }
+  for (const zone of CURRENT_ZONES) {
+    targets.push({
+      id: zone.id,
+      type: "current",
+      entity: zone,
+      x: zone.pattern === "rotating" ? zone.x : zone.x + zone.w / 2,
+      y: zone.pattern === "rotating" ? zone.y : zone.y + zone.h / 2,
+      radius: zone.pattern === "rotating" ? zone.radius : Math.hypot(zone.w, zone.h) / 2,
+      directionLabel: getCurrentFlowVector(zone, originX, originY).label
+    });
+  }
+
+  return targets;
+}
+
+function distanceToSegment(x, y, start, end) {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared === 0) return Math.hypot(x - start.x, y - start.y);
+  const projection = Math.max(0, Math.min(1, ((x - start.x) * dx + (y - start.y) * dy) / lengthSquared));
+  return Math.hypot(x - (start.x + projection * dx), y - (start.y + projection * dy));
+}
+
+function updateSonar(deltaTime) {
+  sonarSystem.cooldownRemaining = Math.max(0, sonarSystem.cooldownRemaining - deltaTime);
+  sonarSystem.energy = Math.min(
+    100,
+    sonarSystem.energy + SONAR_CONFIG.energyRechargeRate * deltaTime
+  );
+  sonarSystem.feedbackTimer = Math.max(0, sonarSystem.feedbackTimer - deltaTime);
+  sonarSystem.detections = sonarSystem.detections
+    .map((detection) => ({ ...detection, timer: detection.timer - deltaTime }))
+    .filter((detection) => detection.timer > 0);
+  sonarSystem.revealedPathways = sonarSystem.revealedPathways
+    .map((reveal) => ({ ...reveal, timer: reveal.timer - deltaTime }))
+    .filter((reveal) => reveal.timer > 0);
+
+  for (const wave of sonarSystem.waves) {
+    const targets = getSonarTargets(wave.x, wave.y);
+    wave.age += deltaTime;
+    wave.previousRadius = wave.radius;
+    wave.radius = Math.min(
+      SONAR_CONFIG.range,
+      SONAR_CONFIG.range * wave.age / SONAR_CONFIG.waveDuration
+    );
+
+    for (const target of targets) {
+      if (wave.detectedIds.has(target.id)) continue;
+      const distance = Math.hypot(target.x - wave.x, target.y - wave.y);
+      if (
+        distance - target.radius <= wave.radius &&
+        distance + target.radius >= wave.previousRadius &&
+        distance - target.radius <= SONAR_CONFIG.range
+      ) {
+        wave.detectedIds.add(target.id);
+        sonarSystem.detections.push({
+          id: target.id,
+          type: target.type,
+          entity: target.entity,
+          directionLabel: target.directionLabel,
+          timer: SONAR_CONFIG.detectionDuration
+        });
+        sonarSystem.detectionCount += 1;
+      }
+    }
+
+    for (const pathway of SONAR_PATHWAYS) {
+      if (wave.revealedPathIds.has(pathway.id)) continue;
+      let nearestDistance = Infinity;
+      for (let index = 1; index < pathway.points.length; index += 1) {
+        nearestDistance = Math.min(
+          nearestDistance,
+          distanceToSegment(wave.x, wave.y, pathway.points[index - 1], pathway.points[index])
+        );
+      }
+      if (
+        nearestDistance <= wave.radius &&
+        nearestDistance >= wave.previousRadius &&
+        nearestDistance <= SONAR_CONFIG.range
+      ) {
+        wave.revealedPathIds.add(pathway.id);
+        sonarSystem.revealedPathways.push({
+          id: pathway.id,
+          timer: SONAR_CONFIG.pathwayRevealDuration
+        });
+        sonarSystem.detectionCount += 1;
+      }
+    }
+  }
+
+  sonarSystem.waves = sonarSystem.waves.filter(
+    (wave) => wave.age < SONAR_CONFIG.waveDuration
+  );
+  if (sonarSystem.feedbackTimer === 0) {
+    sonarSystem.detectionCount = 0;
+  }
+}
+
 window.addEventListener(
   "keydown",
   (event) => {
@@ -482,6 +842,11 @@ window.addEventListener(
       } else {
         resetPlayerStatus();
       }
+      return;
+    }
+
+    if (event.key === "q" || event.key === "Q" || event.code === "KeyQ") {
+      if (!event.repeat) activateSonar();
       return;
     }
 
@@ -946,6 +1311,20 @@ function isCollidingWithWalls(cx, cy, radius) {
 function resetPlayerStatus() {
   const wasLevelComplete = gameState.gameStatus === "levelComplete";
 
+  sonarSystem.energy = 100;
+  sonarSystem.cooldownRemaining = 0;
+  sonarSystem.waves = [];
+  sonarSystem.detections = [];
+  sonarSystem.revealedPathways = [];
+  sonarSystem.detectionCount = 0;
+  sonarSystem.feedbackTimer = 0;
+  currentSystem.activeZone = null;
+  currentSystem.safeZone = null;
+  currentSystem.vectorX = 0;
+  currentSystem.vectorY = 0;
+  currentSystem.intensity = 0;
+  currentSystem.directionLabel = "CALM";
+
   player.x = START_PAD.x;
   player.y = START_PAD.y;
   if (!wasLevelComplete && gameState.gameStatus === "gameOver" && gameState.checkpointsReached > 0) {
@@ -1182,6 +1561,7 @@ updateEnergyBeam();
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
   ambientTime += deltaTime;
+  updateSonar(deltaTime);
 
   if (player.damageCooldown > 0) {
     player.damageCooldown = Math.max(0, player.damageCooldown - deltaTime);
@@ -1210,6 +1590,7 @@ function update(deltaTime) {
   updatePressureSystem(deltaTime);
   updatePowerCircuit(deltaTime);
   updateHydraulicGates(deltaTime);
+  updateCurrentSystem(deltaTime);
 
   // Update ONLY the player's position from the centralized keys object + mild surge current
   let moveX = 0;
@@ -1225,7 +1606,8 @@ function update(deltaTime) {
     if (keys.ArrowDown || keys.s) moveY += 1;
   }
 
-  player.isMoving = moveX !== 0 || moveY !== 0;
+  player.isMoving = moveX !== 0 || moveY !== 0 ||
+    (canControlPlayer && currentSystem.intensity > 0.01);
 
   if (player.isMoving) {
     if (moveX < 0) player.facing = -1;
@@ -1253,6 +1635,10 @@ function update(deltaTime) {
   if (canControlPlayer && currentSurge > 0.05) {
     driftX = Math.cos(ambientTime * 1.7) * 34 * currentSurge;
     driftY = Math.sin(ambientTime * 2.1) * 24 * currentSurge;
+  }
+  if (canControlPlayer && currentSystem.activeZone) {
+    driftX += currentSystem.vectorX * currentSystem.intensity * 70;
+    driftY += currentSystem.vectorY * currentSystem.intensity * 70;
   }
 
   if (player.isMoving || driftX !== 0 || driftY !== 0) {
@@ -2873,6 +3259,223 @@ function drawSentry(sentry) {
   ctx.restore();
 }
 
+function getSonarDetectionPosition(detection) {
+  const entity = detection.entity;
+  if (detection.type === "gate") {
+    return { x: entity.x + entity.w / 2, y: entity.y + entity.h / 2 };
+  }
+  if (detection.type === "obstacle") {
+    return { x: entity.x + entity.w / 2, y: entity.y + entity.h / 2 };
+  }
+  if (detection.type === "current" && entity.pattern !== "rotating") {
+    return { x: entity.x + entity.w / 2, y: entity.y + entity.h / 2 };
+  }
+  return { x: entity.x, y: entity.y };
+}
+
+function drawCurrentArrow(x, y, directionX, directionY, length) {
+  const endX = x + directionX * length;
+  const endY = y + directionY * length;
+  ctx.beginPath();
+  ctx.moveTo(x - directionX * length, y - directionY * length);
+  ctx.lineTo(endX, endY);
+  ctx.moveTo(endX, endY);
+  ctx.lineTo(endX - directionX * 4 - directionY * 3, endY - directionY * 4 + directionX * 3);
+  ctx.moveTo(endX, endY);
+  ctx.lineTo(endX - directionX * 4 + directionY * 3, endY - directionY * 4 - directionX * 3);
+  ctx.stroke();
+}
+
+function drawCurrentZones() {
+  for (const zone of CURRENT_ZONES) {
+    const strength = getCurrentZoneStrength(zone);
+    ctx.save();
+    ctx.beginPath();
+    if (zone.pattern === "rotating") {
+      ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+    } else {
+      ctx.rect(zone.x, zone.y, zone.w, zone.h);
+    }
+    ctx.fillStyle = `rgba(35, 155, 218, ${0.025 + strength * 0.045})`;
+    ctx.fill();
+    ctx.clip();
+
+    ctx.strokeStyle = `rgba(89, 205, 255, ${0.28 + strength * 0.35})`;
+    ctx.fillStyle = "rgba(151, 231, 255, 0.8)";
+    ctx.lineWidth = 1.2;
+
+    if (zone.pattern === "horizontal") {
+      for (let index = 0; index < 5; index += 1) {
+        const y = zone.y + 7 + index * 7;
+        const offset = (currentSystem.flowTime * zone.speed * 46 + index * 27) % zone.w;
+        const x = zone.direction > 0 ? zone.x + offset : zone.x + zone.w - offset;
+        drawCurrentArrow(x, y, zone.direction, 0, 7);
+        ctx.beginPath();
+        ctx.arc(x, y, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (zone.pattern === "vertical") {
+      for (let index = 0; index < 4; index += 1) {
+        const x = zone.x + 7 + index * 14;
+        const offset = (currentSystem.flowTime * zone.speed * 42 + index * 23) % zone.h;
+        const y = zone.direction > 0 ? zone.y + offset : zone.y + zone.h - offset;
+        drawCurrentArrow(x, y, 0, zone.direction, 7);
+        ctx.beginPath();
+        ctx.arc(x, y, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      const turbine = TURBINES[zone.turbineIndex];
+      const rotationDirection = turbine.direction * Math.sign(torqueSystem.spinMultiplier || 1);
+      ctx.setLineDash([5, 6]);
+      ctx.lineDashOffset = -currentSystem.flowTime * zone.speed * rotationDirection * 12;
+      for (const orbitRadius of [zone.radius * 0.42, zone.radius * 0.72]) {
+        ctx.beginPath();
+        ctx.arc(zone.x, zone.y, orbitRadius, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.setLineDash([]);
+
+      for (let index = 0; index < 6; index += 1) {
+        const angle = currentSystem.flowTime * zone.speed * rotationDirection + index * Math.PI / 3;
+        const orbitRadius = zone.radius * (0.42 + (index % 2) * 0.3);
+        const x = zone.x + Math.cos(angle) * orbitRadius;
+        const y = zone.y + Math.sin(angle) * orbitRadius;
+        const flow = getCurrentFlowVector(zone, x, y);
+        drawCurrentArrow(x, y, flow.x, flow.y, 6);
+        ctx.beginPath();
+        ctx.arc(x, y, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+
+    ctx.save();
+    ctx.strokeStyle = `rgba(79, 197, 250, ${0.3 + strength * 0.35})`;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 5]);
+    ctx.beginPath();
+    if (zone.pattern === "rotating") {
+      ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+    } else {
+      ctx.rect(zone.x, zone.y, zone.w, zone.h);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = "rgba(164, 230, 255, 0.8)";
+    ctx.fillText(
+      `${zone.id} // ${zone.label}`,
+      zone.pattern === "rotating" ? zone.x : zone.x + zone.w / 2,
+      zone.pattern === "rotating" ? zone.y - zone.radius - 5 : zone.y - 4
+    );
+    ctx.restore();
+  }
+
+  for (const zone of CURRENT_SAFE_ZONES) {
+    const isActive = currentSystem.safeZone === zone;
+    ctx.save();
+    ctx.strokeStyle = isActive ? "rgba(121, 255, 198, 0.75)" : "rgba(121, 255, 198, 0.2)";
+    ctx.lineWidth = isActive ? 1.5 : 1;
+    ctx.setLineDash([3, 5]);
+    ctx.beginPath();
+    ctx.arc(zone.x, zone.y, zone.radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+}
+
+function drawSonarEffects() {
+  ctx.save();
+
+  for (const pathwayReveal of sonarSystem.revealedPathways) {
+    const pathway = SONAR_PATHWAYS.find((entry) => entry.id === pathwayReveal.id);
+    if (!pathway) continue;
+
+    const alpha = Math.min(1, pathwayReveal.timer);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = "rgba(70, 203, 255, 0.82)";
+    ctx.lineWidth = 3;
+    ctx.setLineDash([8, 6]);
+    ctx.lineDashOffset = -ambientTime * 18;
+    ctx.beginPath();
+    ctx.moveTo(pathway.points[0].x, pathway.points[0].y);
+    for (let index = 1; index < pathway.points.length; index += 1) {
+      ctx.lineTo(pathway.points[index].x, pathway.points[index].y);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    const destination = pathway.points[pathway.points.length - 1];
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.textAlign = "center";
+    ctx.fillStyle = "#b8f2ff";
+    ctx.fillText(`NAV CLUE // ${pathway.label}`, destination.x, destination.y - 12);
+  }
+
+  for (const detection of sonarSystem.detections) {
+    const position = getSonarDetectionPosition(detection);
+    const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 9);
+    const alpha = Math.min(1, detection.timer / 0.35);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = `rgba(94, 218, 255, ${0.55 + pulse * 0.4})`;
+    ctx.fillStyle = `rgba(50, 180, 255, ${0.08 + pulse * 0.08})`;
+    ctx.lineWidth = 1.8;
+
+    if (detection.type === "current") {
+      const zone = detection.entity;
+      ctx.strokeStyle = "#a8f0ff";
+      if (zone.pattern === "rotating") {
+        ctx.beginPath();
+        ctx.arc(zone.x, zone.y, zone.radius + 5, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.strokeRect(zone.x - 4, zone.y - 4, zone.w + 8, zone.h + 8);
+      }
+      ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#c8f5ff";
+      ctx.fillText(`FLOW // ${detection.directionLabel}`, position.x, zone.pattern === "rotating"
+        ? zone.y - zone.radius - 10
+        : zone.y - 9);
+    } else if (detection.type === "obstacle") {
+      const wall = detection.entity;
+      ctx.fillRect(wall.x, wall.y, wall.w, wall.h);
+      ctx.strokeRect(wall.x - 3, wall.y - 3, wall.w + 6, wall.h + 6);
+    } else {
+      const targetRadius = detection.type === "gate"
+        ? Math.max(detection.entity.w, detection.entity.h) / 2
+        : detection.entity.radius || 14;
+      ctx.beginPath();
+      ctx.arc(position.x, position.y, targetRadius + 6 + pulse * 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+
+  for (const wave of sonarSystem.waves) {
+    const progress = wave.radius / SONAR_CONFIG.range;
+    const alpha = Math.max(0.08, 1 - progress);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = "rgba(75, 202, 255, 0.9)";
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.arc(wave.x, wave.y, wave.radius, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.strokeStyle = "rgba(150, 232, 255, 0.42)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(wave.x, wave.y, Math.max(0, wave.radius - 5), 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  ctx.globalAlpha = 1;
+  ctx.textAlign = "left";
+  ctx.restore();
+}
+
 function drawDepthVignette() {
   const vignette = ctx.createRadialGradient(
     CANVAS_WIDTH / 2,
@@ -3180,6 +3783,82 @@ function drawHUD() {
   ctx.textAlign = "left";
 }
 
+function drawSonarHUD() {
+  const isScanning = sonarSystem.waves.length > 0;
+  const isRecharging = sonarSystem.cooldownRemaining > 0 ||
+    sonarSystem.energy < SONAR_CONFIG.energyCost;
+  const status = isScanning
+    ? "SONAR SCANNING"
+    : isRecharging
+      ? `SONAR RECHARGING ${Math.ceil(Math.max(
+        sonarSystem.cooldownRemaining,
+        (SONAR_CONFIG.energyCost - sonarSystem.energy) / SONAR_CONFIG.energyRechargeRate
+      ))}s`
+      : "SONAR READY";
+  const statusColor = isScanning ? "#83e6ff" : isRecharging ? "#ffca65" : "#8effd0";
+  const energyPercentage = Math.round(sonarSystem.energy);
+
+  ctx.save();
+  ctx.fillStyle = "rgba(3, 14, 28, 0.94)";
+  drawRoundedRectPath(18, 49, 224, 39, 4);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(75, 202, 255, 0.72)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = statusColor;
+  ctx.fillText(status, 27, 59);
+
+  ctx.font = '8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#b8ecff";
+  ctx.fillText(`ENERGY ${energyPercentage}%`, 27, 71);
+  ctx.fillStyle = "rgba(102, 144, 164, 0.45)";
+  drawRoundedRectPath(101, 68, 53, 6, 2);
+  ctx.fill();
+  ctx.fillStyle = statusColor;
+  drawRoundedRectPath(101, 68, 53 * sonarSystem.energy / 100, 6, 2);
+  ctx.fill();
+  ctx.fillStyle = "#b8ecff";
+  ctx.fillText(`DETECTIONS FOUND: ${sonarSystem.detectionCount}`, 27, 82);
+  ctx.restore();
+}
+
+function drawCurrentHUD() {
+  const safe = currentSystem.safeZone !== null;
+  const active = currentSystem.activeZone !== null;
+  const stateLabel = active
+    ? `FLOW ZONE ACTIVE // ${currentSystem.activeZone.id}`
+    : safe
+      ? `SAFE CURRENT ZONE // ${currentSystem.safeZone.id}`
+      : "CURRENT FLOW // NORMAL";
+  const direction = currentSystem.directionLabel;
+  const intensity = Math.round(currentSystem.intensity * 100);
+
+  ctx.save();
+  ctx.fillStyle = "rgba(3, 14, 28, 0.94)";
+  drawRoundedRectPath(250, 49, 430, 39, 4);
+  ctx.fill();
+  ctx.strokeStyle = active
+    ? "rgba(69, 197, 255, 0.75)"
+    : safe
+      ? "rgba(121, 255, 198, 0.62)"
+      : "rgba(139, 173, 193, 0.48)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = active ? "#8de4ff" : safe ? "#8effd0" : "#b8ecff";
+  ctx.fillText(stateLabel, 260, 59);
+  ctx.font = '8px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#b8ecff";
+  ctx.fillText(`CURRENT DIRECTION: ${direction}`, 260, 77);
+  ctx.textAlign = "right";
+  ctx.fillText(`CURRENT INTENSITY: ${intensity}%`, 670, 77);
+  ctx.restore();
+}
+
 function configureCampaignLevel() {
   const level = LEVEL_CONFIGS[gameState.currentLevel - 1];
   torqueSystem.baseTorque = level.surgeBase;
@@ -3228,6 +3907,7 @@ function draw() {
   drawDepthVignette();
   drawSpotlightSystem();
   drawPressureZones();
+  drawCurrentZones();
   drawSafeCorridor();
   drawPowerCircuit();
   drawExitGate();
@@ -3237,12 +3917,15 @@ function draw() {
   drawEnergyBeam();
   for (const sentry of SENTRIES) drawSentry(sentry);
   drawPlayer();
+  drawSonarEffects();
   drawPuzzleUI();
   drawAlertBanners();
   drawGateStatusBanner();
   drawPowerFeedback();
   drawHUD();
   drawPowerStatusIndicator();
+  drawSonarHUD();
+  drawCurrentHUD();
 }
 // Draw gate status banner and HUD integration
 function drawGateStatusBanner() {
