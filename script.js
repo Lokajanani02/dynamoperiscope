@@ -1722,7 +1722,7 @@ window.addEventListener(
       if (gameState.gameStatus === "levelComplete") {
         advanceCampaignLevel();
       } else {
-        resetPlayerStatus();
+        resetPlayerStatus(gameState.gameStatus === "campaignComplete");
       }
       return;
     }
@@ -1965,7 +1965,14 @@ function tryActivateNearbyPowerNode() {
 }
 
 function tryInteractWithNearest() {
-  if (!nearbyInteraction) return;
+  if (
+    !nearbyInteraction ||
+    gameState.gameStatus === "gameOver" ||
+    gameState.gameStatus === "levelComplete" ||
+    gameState.gameStatus === "campaignComplete"
+  ) {
+    return;
+  }
   playGameSound("interact");
   if (nearbyInteraction.type === "generator") {
     toggleEmergencyGenerator(nearbyInteraction.index);
@@ -3227,6 +3234,13 @@ function update(deltaTime) {
     updateCutscene(deltaTime);
     return;
   }
+  if (
+    gameState.gameStatus === "gameOver" ||
+    gameState.gameStatus === "levelComplete" ||
+    gameState.gameStatus === "campaignComplete"
+  ) {
+    return;
+  }
   cutsceneSystem.storyMessageTimer = Math.max(
     0,
     cutsceneSystem.storyMessageTimer - deltaTime
@@ -3271,7 +3285,9 @@ function update(deltaTime) {
   let moveY = 0;
 
   const canControlPlayer =
-    gameState.gameStatus !== "gameOver" && gameState.gameStatus !== "levelComplete";
+    gameState.gameStatus !== "gameOver" &&
+    gameState.gameStatus !== "levelComplete" &&
+    gameState.gameStatus !== "campaignComplete";
 
   if (canControlPlayer) {
     if (keys.ArrowLeft || keys.a) moveX -= 1;
@@ -6331,7 +6347,7 @@ function advanceCampaignLevel() {
   }
 
   configureCampaignLevel();
-  resetPlayerStatus();
+  resetPlayerStatus(true);
   player.x = START_PAD.x;
   player.y = START_PAD.y;
   gameState.gameStatus = "ready";
