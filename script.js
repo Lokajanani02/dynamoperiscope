@@ -392,12 +392,21 @@ let checkpointFeedbackTimer = 0;
 const SONAR_CONFIG = {
   range: 320,
   waveDuration: 1.2,
-  cooldown: 6,
-  energyCost: 40,
   energyRechargeRate: 10,
   detectionDuration: 2.5,
   pathwayRevealDuration: 5
 };
+
+const SONAR_MODES = {
+  standard: { label: "STANDARD", energyCost: 20, cooldown: 3, range: 300 },
+  deep: { label: "DEEP", energyCost: 40, cooldown: 6, range: 320 },
+  threat: { label: "THREAT", energyCost: 30, cooldown: 4, range: 320 }
+};
+
+const SONAR_HIDDEN_OBJECTS = [
+  { id: "HIDDEN-BYPASS", label: "SEALED COOLANT BYPASS", x: 150, y: 268, radius: 12 },
+  { id: "HIDDEN-CACHE", label: "MAINTENANCE CACHE", x: 650, y: 435, radius: 12 }
+];
 
 const SONAR_PATHWAYS = [
   {
@@ -428,11 +437,15 @@ const SONAR_PATHWAYS = [
 const sonarSystem = {
   energy: 100,
   cooldownRemaining: 0,
+  mode: "standard",
   waves: [],
   detections: [],
   revealedPathways: [],
+  discoveredObjects: new Set(),
   detectionCount: 0,
-  feedbackTimer: 0
+  feedbackTimer: 0,
+  statusMessage: "",
+  statusTimer: 0
 };
 
 const PRESSURE_ZONES = [
@@ -884,32 +897,59 @@ function updateInterference(deltaTime) {
   }
 }
 
+function getSonarModeConfig() {
+  return SONAR_MODES[sonarSystem.mode];
+}
+
+function setSonarStatus(message, duration = 2.5) {
+  sonarSystem.statusMessage = message;
+  sonarSystem.statusTimer = duration;
+}
+
+function cycleSonarMode() {
+  const modes = Object.keys(SONAR_MODES);
+  const currentIndex = modes.indexOf(sonarSystem.mode);
+  sonarSystem.mode = modes[(currentIndex + 1) % modes.length];
+  setSonarStatus(`${getSonarModeConfig().label} SCAN SELECTED`);
+  playGameSound("select");
+}
+
 function activateSonar() {
+  const modeConfig = getSonarModeConfig();
   if (
     gameState.gameStatus === "gameOver" ||
     gameState.gameStatus === "levelComplete" ||
-    gameState.gameStatus === "campaignComplete" ||
-    sonarSystem.cooldownRemaining > 0 ||
-    sonarSystem.energy < SONAR_CONFIG.energyCost
+    gameState.gameStatus === "campaignComplete"
   ) {
     return;
   }
 
-  sonarSystem.energy -= SONAR_CONFIG.energyCost;
+  if (sonarSystem.cooldownRemaining > 0) return;
+  if (sonarSystem.energy < modeConfig.energyCost) {
+    setSonarStatus(`INSUFFICIENT ENERGY // ${modeConfig.label}`);
+    playGameSound("warning");
+    return;
+  }
+
+  sonarSystem.energy -= modeConfig.energyCost;
   missionPerformance.sonarUses += 1;
-  missionPerformance.sonarEnergyUsed += SONAR_CONFIG.energyCost;
-  sonarSystem.cooldownRemaining = SONAR_CONFIG.cooldown;
+  missionPerformance.sonarEnergyUsed += modeConfig.energyCost;
+  sonarSystem.cooldownRemaining = modeConfig.cooldown;
   sonarSystem.detectionCount = 0;
   sonarSystem.feedbackTimer = SONAR_CONFIG.detectionDuration + 1;
+  setSonarStatus(`${modeConfig.label} SCAN ACTIVE`, SONAR_CONFIG.detectionDuration);
   sonarSystem.waves.push({
     x: player.x,
     y: player.y,
     age: 0,
     radius: 0,
     previousRadius: 0,
+    mode: sonarSystem.mode,
+    range: modeConfig.range,
     detectedIds: new Set(),
     revealedPathIds: new Set()
   });
+  playGameSound("sonar");
 }
 
 function getSonarTargets(originX = player.x, originY = player.y) {
@@ -923,15 +963,32 @@ function getSonarTargets(originX = player.x, originY = player.y) {
       entity: wall,
       x: wall.x + wall.w / 2,
       y: wall.y + wall.h / 2,
-      radius: Math.hypot(wall.w, wall.h) / 2
+      radius: Math.hypot(wall.w, wall.h) / 2,
+      modes: ["standard"]
     });
   });
 
   for (const sentry of SENTRIES) {
-    targets.push({ id: sentry.id, type: "sentry", entity: sentry, x: sentry.x, y: sentry.y, radius: sentry.radius });
+    targets.push({
+      id: sentry.id,
+      type: "sentry",
+      entity: sentry,
+      x: sentry.x,
+      y: sentry.y,
+      radius: sentry.radius,
+      modes: ["threat"]
+    });
   }
   for (const prism of PRISMS) {
-    targets.push({ id: `prism-${prism.id}`, type: "prism", entity: prism, x: prism.x, y: prism.y, radius: prism.radius });
+    targets.push({
+      id: `prism-${prism.id}`,
+      type: "prism",
+      entity: prism,
+      x: prism.x,
+      y: prism.y,
+      radius: prism.radius,
+      modes: ["deep"]
+    });
   }
   for (const gate of HYDRAULIC_GATES) {
     targets.push({
@@ -940,11 +997,42 @@ function getSonarTargets(originX = player.x, originY = player.y) {
       entity: gate,
       x: gate.x + gate.w / 2,
       y: gate.y + gate.h / 2,
-      radius: Math.hypot(gate.w, gate.h) / 2
+      radius: Math.hypot(gate.w, gate.h) / 2,
+      modes: ["deep"]
     });
   }
   for (const node of POWER_NODES) {
-    targets.push({ id: node.id, type: "power node", entity: node, x: node.x, y: node.y, radius: 15 });
+    targets.push({
+      id: node.id,
+      type: "power node",
+      entity: node,
+      x: node.x,
+      y: node.y,
+      radius: 15,
+      modes: ["deep"]
+    });
+  }
+  for (const generator of EMERGENCY_GENERATORS) {
+    targets.push({
+      id: generator.id,
+      type: "generator",
+      entity: generator,
+      x: generator.x,
+      y: generator.y,
+      radius: generator.radius,
+      modes: ["deep"]
+    });
+  }
+  for (const turbine of TURBINES) {
+    targets.push({
+      id: turbine.label,
+      type: "turbine",
+      entity: turbine,
+      x: turbine.x,
+      y: turbine.y,
+      radius: turbine.radius,
+      modes: ["deep"]
+    });
   }
   for (const checkpoint of CHECKPOINTS) {
     targets.push({
@@ -953,7 +1041,8 @@ function getSonarTargets(originX = player.x, originY = player.y) {
       entity: checkpoint,
       x: checkpoint.x,
       y: checkpoint.y,
-      radius: checkpoint.radius
+      radius: checkpoint.radius,
+      modes: ["deep"]
     });
   }
   for (const zone of CURRENT_ZONES) {
@@ -964,7 +1053,8 @@ function getSonarTargets(originX = player.x, originY = player.y) {
       x: zone.pattern === "rotating" ? zone.x : zone.x + zone.w / 2,
       y: zone.pattern === "rotating" ? zone.y : zone.y + zone.h / 2,
       radius: zone.pattern === "rotating" ? zone.radius : Math.hypot(zone.w, zone.h) / 2,
-      directionLabel: getCurrentFlowVector(zone, originX, originY).label
+      directionLabel: getCurrentFlowVector(zone, originX, originY).label,
+      modes: ["standard"]
     });
   }
   if (bossChallenge.active && gameState.currentLevel === TOTAL_LEVELS) {
@@ -974,11 +1064,51 @@ function getSonarTargets(originX = player.x, originY = player.y) {
       entity: TURBINE_CORE_BOSS,
       x: TURBINE_CORE_BOSS.x,
       y: TURBINE_CORE_BOSS.y,
-      radius: TURBINE_CORE_BOSS.radius
+      radius: TURBINE_CORE_BOSS.radius,
+      modes: ["deep", "threat"]
+    });
+  }
+  for (const zone of INTERFERENCE_ZONES) {
+    targets.push({
+      id: zone.id,
+      type: "security hazard",
+      entity: zone,
+      x: zone.x,
+      y: zone.y,
+      radius: zone.radius,
+      modes: ["threat"]
+    });
+  }
+  for (const hiddenObject of SONAR_HIDDEN_OBJECTS) {
+    if (sonarSystem.discoveredObjects.has(hiddenObject.id)) continue;
+    targets.push({
+      id: hiddenObject.id,
+      type: "hidden",
+      entity: hiddenObject,
+      x: hiddenObject.x,
+      y: hiddenObject.y,
+      radius: hiddenObject.radius,
+      modes: ["deep"]
     });
   }
 
   return targets;
+}
+
+function revealNavigationArea(x, y, radius) {
+  const cellSize = NAVIGATION_MAP_CONFIG.cellSize;
+  const minColumn = Math.max(0, Math.floor((x - radius) / cellSize));
+  const maxColumn = Math.min(navigationMap.columns - 1, Math.floor((x + radius) / cellSize));
+  const minRow = Math.max(0, Math.floor((y - radius) / cellSize));
+  const maxRow = Math.min(navigationMap.rows - 1, Math.floor((y + radius) / cellSize));
+
+  for (let row = minRow; row <= maxRow; row += 1) {
+    for (let column = minColumn; column <= maxColumn; column += 1) {
+      if (Math.hypot(x - (column + 0.5) * cellSize, y - (row + 0.5) * cellSize) <= radius) {
+        navigationMap.exploredCells[row * navigationMap.columns + column] = 1;
+      }
+    }
+  }
 }
 
 function distanceToSegment(x, y, start, end) {
@@ -997,6 +1127,8 @@ function updateSonar(deltaTime) {
     sonarSystem.energy + SONAR_CONFIG.energyRechargeRate * deltaTime
   );
   sonarSystem.feedbackTimer = Math.max(0, sonarSystem.feedbackTimer - deltaTime);
+  sonarSystem.statusTimer = Math.max(0, sonarSystem.statusTimer - deltaTime);
+  if (sonarSystem.statusTimer === 0) sonarSystem.statusMessage = "";
   sonarSystem.detections = sonarSystem.detections
     .map((detection) => ({ ...detection, timer: detection.timer - deltaTime }))
     .filter((detection) => detection.timer > 0);
@@ -1005,13 +1137,14 @@ function updateSonar(deltaTime) {
     .filter((reveal) => reveal.timer > 0);
 
   for (const wave of sonarSystem.waves) {
-    const targets = getSonarTargets(wave.x, wave.y);
-    const effectiveRange = SONAR_CONFIG.range * (1 - interferenceSystem.intensity * 0.45);
+    const targets = getSonarTargets(wave.x, wave.y)
+      .filter((target) => target.modes.includes(wave.mode));
+    const effectiveRange = wave.range * (1 - interferenceSystem.intensity * 0.45);
     wave.age += deltaTime;
     wave.previousRadius = wave.radius;
     wave.radius = Math.min(
-      SONAR_CONFIG.range,
-      SONAR_CONFIG.range * wave.age / SONAR_CONFIG.waveDuration
+      wave.range,
+      wave.range * wave.age / SONAR_CONFIG.waveDuration
     );
 
     for (const target of targets) {
@@ -1035,12 +1168,21 @@ function updateSonar(deltaTime) {
           directionLabel: target.directionLabel,
           echoOffsetX: Math.sin(noiseSeed * 0.71) * echoError,
           echoOffsetY: Math.cos(noiseSeed * 0.93) * echoError,
+          distance: Math.round(distance / 10) * 10,
+          label: target.entity.label || target.id,
+          duration: SONAR_CONFIG.detectionDuration,
           timer: SONAR_CONFIG.detectionDuration
         });
-        sonarSystem.detectionCount += 1;
+        if (target.type === "hidden") {
+          sonarSystem.discoveredObjects.add(target.id);
+          revealNavigationArea(target.x, target.y, 72);
+          setSonarStatus(`DISCOVERED // ${target.entity.label}`, 4);
+          playGameSound("discovery");
+        }
       }
     }
 
+    if (wave.mode !== "deep") continue;
     for (const pathway of SONAR_PATHWAYS) {
       if (wave.revealedPathIds.has(pathway.id)) continue;
       let nearestDistance = Infinity;
@@ -1058,9 +1200,9 @@ function updateSonar(deltaTime) {
         wave.revealedPathIds.add(pathway.id);
         sonarSystem.revealedPathways.push({
           id: pathway.id,
+          duration: SONAR_CONFIG.pathwayRevealDuration,
           timer: SONAR_CONFIG.pathwayRevealDuration
         });
-        sonarSystem.detectionCount += 1;
       }
     }
   }
@@ -1068,9 +1210,7 @@ function updateSonar(deltaTime) {
   sonarSystem.waves = sonarSystem.waves.filter(
     (wave) => wave.age < SONAR_CONFIG.waveDuration
   );
-  if (sonarSystem.feedbackTimer === 0) {
-    sonarSystem.detectionCount = 0;
-  }
+  sonarSystem.detectionCount = sonarSystem.detections.length;
 }
 
 function getCutsceneCopy() {
@@ -1379,7 +1519,9 @@ function playGameSound(kind) {
     interact: { frequency: 560, duration: 0.1, waveform: "triangle" },
     objective: { frequency: 720, duration: 0.18, waveform: "sine" },
     warning: { frequency: 190, duration: 0.22, waveform: "triangle" },
-    complete: { frequency: 880, duration: 0.3, waveform: "sine" }
+    complete: { frequency: 880, duration: 0.3, waveform: "sine" },
+    sonar: { frequency: 310, duration: 0.24, waveform: "sine" },
+    discovery: { frequency: 790, duration: 0.2, waveform: "sine" }
   };
   const sound = sounds[kind];
   if (!sound) return;
@@ -1584,7 +1726,8 @@ function drawMenuScreen() {
     const instructions = [
       "MOVE  //  WASD OR ARROW KEYS",
       "E  //  Rotate prisms; interact with nodes, gates, generators",
-      "Q  //  Sonar pulse                 M  //  Toggle mini-map",
+      "Q  //  Scan                 T  //  Standard / Deep / Threat",
+      "M  //  Toggle mini-map",
       "OBJECTIVES  //  Follow the map marker and mission HUD",
       "GATES  //  E operates gates when power and pressure allow",
       "BOSS  //  Evade warned waves; route prism light and power",
@@ -1729,6 +1872,11 @@ window.addEventListener(
 
     if (event.key === "q" || event.key === "Q" || event.code === "KeyQ") {
       if (!event.repeat) activateSonar();
+      return;
+    }
+
+    if (event.key === "t" || event.key === "T" || event.code === "KeyT") {
+      if (!event.repeat) cycleSonarMode();
       return;
     }
 
@@ -2513,11 +2661,14 @@ function resetPlayerStatus(resetMissionLayout = false) {
 
   sonarSystem.energy = 100;
   sonarSystem.cooldownRemaining = 0;
+  sonarSystem.mode = "standard";
   sonarSystem.waves = [];
   sonarSystem.detections = [];
   sonarSystem.revealedPathways = [];
   sonarSystem.detectionCount = 0;
   sonarSystem.feedbackTimer = 0;
+  sonarSystem.statusMessage = "";
+  sonarSystem.statusTimer = 0;
   interferenceSystem.activeZone = null;
   interferenceSystem.recoveryZone = null;
   interferenceSystem.intensity = 0;
@@ -5300,7 +5451,7 @@ function drawSonarEffects() {
     const pathway = SONAR_PATHWAYS.find((entry) => entry.id === pathwayReveal.id);
     if (!pathway) continue;
 
-    const alpha = Math.min(1, pathwayReveal.timer);
+    const alpha = Math.min(1, pathwayReveal.timer / pathwayReveal.duration);
     ctx.globalAlpha = alpha;
     ctx.strokeStyle = "rgba(70, 203, 255, 0.82)";
     ctx.lineWidth = 3;
@@ -5324,12 +5475,19 @@ function drawSonarEffects() {
   for (const detection of sonarSystem.detections) {
     const position = getSonarDetectionPosition(detection);
     const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 9);
-    const alpha = Math.min(1, detection.timer / 0.35);
+    const alpha = Math.min(1, detection.timer / detection.duration);
     ctx.save();
     ctx.translate(detection.echoOffsetX || 0, detection.echoOffsetY || 0);
     ctx.globalAlpha = alpha;
-    ctx.strokeStyle = `rgba(94, 218, 255, ${0.55 + pulse * 0.4})`;
-    ctx.fillStyle = `rgba(50, 180, 255, ${0.08 + pulse * 0.08})`;
+    const detectionColor = ["sentry", "boss", "security hazard"].includes(detection.type)
+      ? "#ff8d78"
+      : ["gate", "generator", "turbine", "hidden"].includes(detection.type)
+        ? "#ffd27b"
+        : "#5edbff";
+    ctx.shadowColor = detectionColor;
+    ctx.shadowBlur = 9;
+    ctx.strokeStyle = detectionColor;
+    ctx.fillStyle = `${detectionColor}22`;
     ctx.lineWidth = 1.8;
 
     if (detection.type === "current") {
@@ -5362,24 +5520,68 @@ function drawSonarEffects() {
       ctx.font = 'bold 8px Consolas, "Courier New", monospace';
       ctx.textAlign = "center";
       ctx.fillStyle = "#ffe4a8";
-      ctx.fillText("TURBINE CORE", position.x, position.y - detection.entity.radius - 14);
+      ctx.fillText(
+        `TURBINE CORE ~${detection.distance}m`,
+        position.x,
+        position.y - detection.entity.radius - 14
+      );
     } else {
       const targetRadius = detection.type === "gate"
         ? Math.max(detection.entity.w, detection.entity.h) / 2
         : detection.entity.radius || 14;
-      ctx.beginPath();
-      ctx.arc(position.x, position.y, targetRadius + 6 + pulse * 3, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      if (detection.type === "hidden") {
+        const markerSize = 9 + pulse * 2;
+        ctx.beginPath();
+        ctx.moveTo(position.x, position.y - markerSize);
+        ctx.lineTo(position.x + markerSize, position.y);
+        ctx.lineTo(position.x, position.y + markerSize);
+        ctx.lineTo(position.x - markerSize, position.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      } else if (detection.type === "generator") {
+        ctx.strokeRect(position.x - 9, position.y - 9, 18, 18);
+        ctx.fillRect(position.x - 3, position.y - 3, 6, 6);
+      } else if (detection.type === "sentry") {
+        ctx.beginPath();
+        ctx.moveTo(position.x, position.y - targetRadius - 3);
+        ctx.lineTo(position.x + targetRadius + 4, position.y);
+        ctx.lineTo(position.x, position.y + targetRadius + 3);
+        ctx.lineTo(position.x - targetRadius - 4, position.y);
+        ctx.closePath();
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(position.x, position.y, targetRadius + 5 + pulse * 2, 0, Math.PI * 2);
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.arc(position.x, position.y, targetRadius + 6 + pulse * 3, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+    if (detection.type !== "boss") {
+      const labelY = detection.type === "current"
+        ? position.y - (detection.entity.radius || 12) - 13
+        : Math.max(50, position.y - (detection.entity.radius || 12) - 13);
+      ctx.shadowBlur = 0;
+      ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+      ctx.textAlign = "center";
+      ctx.fillStyle = detectionColor;
+      ctx.fillText(`${detection.label} ~${detection.distance}m`, position.x, labelY);
     }
     ctx.restore();
   }
 
   for (const wave of sonarSystem.waves) {
-    const progress = wave.radius / SONAR_CONFIG.range;
+    const progress = wave.radius / wave.range;
     const alpha = Math.max(0.08, 1 - progress);
     ctx.globalAlpha = alpha;
-    ctx.strokeStyle = "rgba(75, 202, 255, 0.9)";
+    ctx.strokeStyle = wave.mode === "threat"
+      ? "rgba(255, 141, 120, 0.9)"
+      : wave.mode === "deep"
+        ? "rgba(255, 210, 123, 0.9)"
+        : "rgba(75, 202, 255, 0.9)";
     ctx.lineWidth = 2.2;
     ctx.beginPath();
     ctx.arc(wave.x, wave.y, wave.radius, 0, Math.PI * 2);
@@ -5389,6 +5591,13 @@ function drawSonarEffects() {
     ctx.beginPath();
     ctx.arc(wave.x, wave.y, Math.max(0, wave.radius - 5), 0, Math.PI * 2);
     ctx.stroke();
+    ctx.strokeStyle = "rgba(150, 232, 255, 0.2)";
+    ctx.lineWidth = 1;
+    for (const fraction of [0.34, 0.68]) {
+      ctx.beginPath();
+      ctx.arc(wave.x, wave.y, wave.radius * fraction, 0, Math.PI * 2);
+      ctx.stroke();
+    }
   }
 
   ctx.globalAlpha = 1;
@@ -6161,43 +6370,73 @@ function drawMissionSummary() {
 
 function drawSonarHUD() {
   const isScanning = sonarSystem.waves.length > 0;
+  const modeConfig = getSonarModeConfig();
   const isRecharging = sonarSystem.cooldownRemaining > 0 ||
-    sonarSystem.energy < SONAR_CONFIG.energyCost;
+    sonarSystem.energy < modeConfig.energyCost;
   const status = isScanning
     ? "SONAR SCANNING"
     : isRecharging
-      ? `SONAR RECHARGING ${Math.ceil(Math.max(
-        sonarSystem.cooldownRemaining,
-        (SONAR_CONFIG.energyCost - sonarSystem.energy) / SONAR_CONFIG.energyRechargeRate
-      ))}s`
+      ? sonarSystem.cooldownRemaining > 0
+        ? `COOLDOWN ${Math.ceil(sonarSystem.cooldownRemaining)}s`
+        : `NEED ${modeConfig.energyCost}% ENERGY`
       : "SONAR READY";
   const statusColor = isScanning ? "#83e6ff" : isRecharging ? "#ffca65" : "#8effd0";
   const energyPercentage = Math.round(sonarSystem.energy);
+  let nearestDetection = null;
+  let nearestDistance = Infinity;
+  for (const detection of sonarSystem.detections) {
+    const position = getSonarDetectionPosition(detection);
+    const distance = Math.hypot(player.x - position.x, player.y - position.y);
+    if (distance < nearestDistance) {
+      nearestDistance = distance;
+      nearestDetection = detection;
+    }
+  }
 
   ctx.save();
   ctx.fillStyle = "rgba(3, 14, 28, 0.94)";
-  drawRoundedRectPath(18, 49, 224, 39, 4);
+  drawRoundedRectPath(18, 49, 224, 67, 4);
   ctx.fill();
   ctx.strokeStyle = "rgba(75, 202, 255, 0.72)";
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
   ctx.textBaseline = "middle";
-  ctx.fillStyle = statusColor;
-  ctx.fillText(status, 27, 59);
+  ctx.fillStyle = "#b8ecff";
+  ctx.fillText(`MODE: ${modeConfig.label} [T]`, 27, 58);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#83e6ff";
+  ctx.fillText(`FOUND ${sonarSystem.detections.length}`, 233, 58);
+  ctx.textAlign = "left";
 
-  ctx.font = '8px Consolas, "Courier New", monospace';
+  ctx.font = '7px Consolas, "Courier New", monospace';
   ctx.fillStyle = "#b8ecff";
-  ctx.fillText(`ENERGY ${energyPercentage}%`, 27, 71);
+  ctx.fillText(`ENERGY ${energyPercentage}%`, 27, 70);
   ctx.fillStyle = "rgba(102, 144, 164, 0.45)";
-  drawRoundedRectPath(101, 68, 53, 6, 2);
+  drawRoundedRectPath(101, 67, 53, 6, 2);
   ctx.fill();
   ctx.fillStyle = statusColor;
-  drawRoundedRectPath(101, 68, 53 * sonarSystem.energy / 100, 6, 2);
+  drawRoundedRectPath(101, 67, 53 * sonarSystem.energy / 100, 6, 2);
   ctx.fill();
+  ctx.fillStyle = statusColor;
+  ctx.fillText(status, 27, 81);
+
   ctx.fillStyle = "#b8ecff";
-  ctx.fillText(`DETECTIONS FOUND: ${sonarSystem.detectionCount}`, 27, 82);
+  const nearestLabel = nearestDetection
+    ? `${nearestDetection.label.slice(0, 17)} ~${Math.round(nearestDistance / 10) * 10}m`
+    : "NONE";
+  ctx.fillText(`NEAREST: ${nearestLabel}`, 27, 93);
+
+  if (sonarSystem.statusMessage) {
+    ctx.fillStyle = sonarSystem.statusMessage.startsWith("INSUFFICIENT")
+      ? "#ffca65"
+      : sonarSystem.statusMessage.startsWith("DISCOVERED")
+        ? "#8effd0"
+        : "#83e6ff";
+    ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+    ctx.fillText(sonarSystem.statusMessage.slice(0, 35), 27, 105);
+  }
   ctx.restore();
 }
 
