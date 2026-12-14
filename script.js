@@ -84,6 +84,74 @@ const missionPerformance = {
   completedMissions: []
 };
 
+const EQUIPMENT_SAVE_KEY = "dynamicPeriscope.playerEquipment.v1";
+const EQUIPMENT_UPGRADES = [
+  {
+    id: "sonarArray",
+    name: "HYDROACOUSTIC ARRAY",
+    unlockAfterMission: 0,
+    costs: [45, 70, 100],
+    description: "Extends scan range and reduces advanced-scan energy draw.",
+    effects: [
+      "RANGE +8% // DEEP/THREAT -2 ENERGY",
+      "RANGE +16% // DEEP/THREAT -4 ENERGY",
+      "RANGE +24% // DEEP/THREAT -6 ENERGY"
+    ]
+  },
+  {
+    id: "echoAnalyzer",
+    name: "ECHO ANALYZER",
+    unlockAfterMission: 1,
+    costs: [50, 75, 105],
+    description: "Classifies echoes and improves marker clarity and duration.",
+    effects: [
+      "CATEGORY ID // MARKERS +0.4s",
+      "CLEARER ECHOES // MARKERS +0.8s",
+      "HIGH-FIDELITY ID // MARKERS +1.2s"
+    ]
+  },
+  {
+    id: "capacitor",
+    name: "AUXILIARY CAPACITOR",
+    unlockAfterMission: 2,
+    costs: [60, 85, 110],
+    description: "Expands sonar reserves and improves backup battery capacity.",
+    effects: [
+      "+20 SONAR / +15 BACKUP // FASTER RECHARGE",
+      "+40 SONAR / +30 BACKUP // FASTER RECHARGE",
+      "+60 SONAR / +45 BACKUP // FASTER RECHARGE"
+    ]
+  },
+  {
+    id: "pressureSuit",
+    name: "PRESSURE-SHUNT SUIT",
+    unlockAfterMission: 3,
+    costs: [55, 80, 110],
+    description: "Improves movement efficiency and pressure recovery.",
+    effects: [
+      "MOVE +5% // PRESSURE RECOVERY +15%",
+      "MOVE +10% // PRESSURE RECOVERY +30%",
+      "MOVE +15% // PRESSURE RECOVERY +45%"
+    ]
+  }
+];
+
+const equipmentSystem = {
+  credits: 0,
+  levels: {
+    sonarArray: 0,
+    echoAnalyzer: 0,
+    capacitor: 0,
+    pressureSuit: 0
+  },
+  highestMissionCompleted: 0,
+  rewardedMissions: [],
+  claimedDiscoveries: [],
+  notification: "",
+  notificationTimer: 0,
+  returnScreen: "mainMenu"
+};
+
 // Per-level objectives config (expandable)
 const LEVEL_OBJECTIVES = [
   {
@@ -1000,7 +1068,211 @@ function updateInterference(deltaTime) {
 }
 
 function getSonarModeConfig() {
-  return SONAR_MODES[sonarSystem.mode];
+  const modeConfig = SONAR_MODES[sonarSystem.mode] || SONAR_MODES.standard;
+  const arrayLevel = getEquipmentLevel("sonarArray");
+  return {
+    ...modeConfig,
+    range: Math.round(modeConfig.range * (1 + arrayLevel * 0.08)),
+    energyCost: modeConfig.energyCost > SONAR_MODES.standard.energyCost
+      ? Math.max(12, modeConfig.energyCost - arrayLevel * 2)
+      : modeConfig.energyCost
+  };
+}
+
+function getEquipmentLevel(id) {
+  const level = equipmentSystem.levels[id];
+  return Number.isInteger(level) ? level : 0;
+}
+
+function setEquipmentNotification(message, duration = 4) {
+  equipmentSystem.notification = message;
+  equipmentSystem.notificationTimer = duration;
+}
+
+function getSonarEnergyCapacity() {
+  return 100 + getEquipmentLevel("capacitor") * 20;
+}
+
+function getSonarEnergyRechargeRate() {
+  return SONAR_CONFIG.energyRechargeRate + getEquipmentLevel("capacitor") * 0.6;
+}
+
+function getBackupBatteryCapacity() {
+  return emergencyPowerSystem.batteryCapacity + getEquipmentLevel("capacitor") * 15;
+}
+
+function getSonarDetectionDuration() {
+  return SONAR_CONFIG.detectionDuration + getEquipmentLevel("echoAnalyzer") * 0.4;
+}
+
+function getSonarIdentificationLabel(target) {
+  const label = target.entity.label || target.id;
+  if (getEquipmentLevel("echoAnalyzer") === 0) return label;
+
+  const categories = {
+    boss: "BOSS",
+    checkpoint: "NAV",
+    current: "CURRENT",
+    gate: "BARRIER",
+    generator: "POWER",
+    hidden: "CACHE",
+    objective: "MISSION",
+    obstacle: "STRUCTURE",
+    sentry: "SECURITY",
+    "security hazard": "HAZARD",
+    turbine: "MECHANICAL"
+  };
+  return `${categories[target.type] || "STRUCTURE"} // ${label}`;
+}
+
+function saveEquipmentProgression() {
+  const saveData = {
+    version: 1,
+    credits: equipmentSystem.credits,
+    levels: equipmentSystem.levels,
+    highestMissionCompleted: equipmentSystem.highestMissionCompleted,
+    rewardedMissions: equipmentSystem.rewardedMissions,
+    claimedDiscoveries: equipmentSystem.claimedDiscoveries
+  };
+  try {
+    window.localStorage.setItem(EQUIPMENT_SAVE_KEY, JSON.stringify(saveData));
+    return true;
+  } catch (error) {
+    setEquipmentNotification("SAVE FAILED // PROGRESSION NOT PERSISTED");
+    return false;
+  }
+}
+
+function loadEquipmentProgression() {
+  let serialized;
+  try {
+    serialized = window.localStorage.getItem(EQUIPMENT_SAVE_KEY);
+  } catch (error) {
+    setEquipmentNotification("SAVE UNAVAILABLE // PROGRESSION IS TEMPORARY");
+    return;
+  }
+  if (!serialized) return;
+
+  let savedData;
+  try {
+    savedData = JSON.parse(serialized);
+  } catch (error) {
+    setEquipmentNotification("SAVE DATA INVALID // DEFAULT GEAR LOADED");
+    return;
+  }
+
+  if (!savedData || typeof savedData !== "object" || savedData.version !== 1) {
+    setEquipmentNotification("SAVE DATA INVALID // DEFAULT GEAR LOADED");
+    return;
+  }
+
+  let invalidValues = false;
+  const credits = Number.isSafeInteger(savedData.credits) && savedData.credits >= 0
+    ? savedData.credits
+    : 0;
+  if (credits !== savedData.credits) invalidValues = true;
+
+  const levels = {};
+  for (const upgrade of EQUIPMENT_UPGRADES) {
+    const level = savedData.levels && savedData.levels[upgrade.id];
+    if (Number.isInteger(level) && level >= 0 && level <= upgrade.costs.length) {
+      levels[upgrade.id] = level;
+    } else {
+      levels[upgrade.id] = 0;
+      invalidValues = true;
+    }
+  }
+
+  const highestMissionCompleted = Number.isInteger(savedData.highestMissionCompleted) &&
+      savedData.highestMissionCompleted >= 0 &&
+      savedData.highestMissionCompleted <= TOTAL_LEVELS
+    ? savedData.highestMissionCompleted
+    : 0;
+  if (highestMissionCompleted !== savedData.highestMissionCompleted) invalidValues = true;
+
+  const rewardedMissions = Array.isArray(savedData.rewardedMissions)
+    ? Array.from(new Set(savedData.rewardedMissions.filter(
+        (level) => Number.isInteger(level) && level >= 1 && level <= TOTAL_LEVELS
+      )))
+    : [];
+  const claimedDiscoveries = Array.isArray(savedData.claimedDiscoveries)
+    ? Array.from(new Set(savedData.claimedDiscoveries.filter(
+        (id) => SONAR_HIDDEN_OBJECTS.some((object) => object.id === id)
+      )))
+    : [];
+  if (
+    !Array.isArray(savedData.rewardedMissions) ||
+    !Array.isArray(savedData.claimedDiscoveries) ||
+    rewardedMissions.length !== savedData.rewardedMissions.length ||
+    claimedDiscoveries.length !== savedData.claimedDiscoveries.length
+  ) {
+    invalidValues = true;
+  }
+
+  equipmentSystem.credits = credits;
+  equipmentSystem.levels = levels;
+  equipmentSystem.highestMissionCompleted = highestMissionCompleted;
+  equipmentSystem.rewardedMissions = rewardedMissions;
+  equipmentSystem.claimedDiscoveries = claimedDiscoveries;
+  for (const id of claimedDiscoveries) sonarSystem.discoveredObjects.add(id);
+  sonarSystem.energy = getSonarEnergyCapacity();
+  emergencyPowerSystem.battery = getBackupBatteryCapacity();
+  if (invalidValues) {
+    setEquipmentNotification("SAVE DATA PARTIAL // INVALID VALUES RESET");
+  }
+}
+
+function awardOptionalDiscoveryCredits(objectId) {
+  if (
+    equipmentSystem.claimedDiscoveries.includes(objectId) ||
+    !SONAR_HIDDEN_OBJECTS.some((object) => object.id === objectId)
+  ) {
+    return 0;
+  }
+
+  const reward = 20;
+  equipmentSystem.claimedDiscoveries.push(objectId);
+  equipmentSystem.credits += reward;
+  setEquipmentNotification(`OPTIONAL DISCOVERY // +${reward} CREDITS`);
+  if (!saveEquipmentProgression()) {
+    setEquipmentNotification("SAVE FAILED // DISCOVERY CREDITS TEMPORARY");
+  }
+  return reward;
+}
+
+function awardMissionCompletionCredits(record) {
+  const previousHighestMission = equipmentSystem.highestMissionCompleted;
+  equipmentSystem.highestMissionCompleted = Math.max(
+    equipmentSystem.highestMissionCompleted,
+    record.level
+  );
+  record.creditsEarned = 0;
+
+  if (!equipmentSystem.rewardedMissions.includes(record.level)) {
+    record.creditsEarned =
+      45 +
+      Math.round(record.ratingPoints * 0.45) +
+      record.objectivesCompleted * 6;
+    equipmentSystem.credits += record.creditsEarned;
+    equipmentSystem.rewardedMissions.push(record.level);
+  }
+
+  const newEquipmentAvailable = EQUIPMENT_UPGRADES.some(
+    (upgrade) =>
+      upgrade.unlockAfterMission > previousHighestMission &&
+      upgrade.unlockAfterMission <= equipmentSystem.highestMissionCompleted
+  );
+  record.newEquipmentAvailable = newEquipmentAvailable;
+  const rewardMessage = record.creditsEarned > 0
+    ? `MISSION CLEAR // +${record.creditsEarned} CREDITS`
+    : "MISSION REPLAY // NO REPEAT CREDIT";
+  setEquipmentNotification(
+    newEquipmentAvailable ? `${rewardMessage} // NEW GEAR AVAILABLE` : rewardMessage,
+    6
+  );
+  if (!saveEquipmentProgression()) {
+    setEquipmentNotification("SAVE FAILED // MISSION REWARDS TEMPORARY", 6);
+  }
 }
 
 function setSonarStatus(message, duration = 2.5) {
@@ -1225,8 +1497,8 @@ function distanceToSegment(x, y, start, end) {
 function updateSonar(deltaTime) {
   sonarSystem.cooldownRemaining = Math.max(0, sonarSystem.cooldownRemaining - deltaTime);
   sonarSystem.energy = Math.min(
-    100,
-    sonarSystem.energy + SONAR_CONFIG.energyRechargeRate * deltaTime
+    getSonarEnergyCapacity(),
+    sonarSystem.energy + getSonarEnergyRechargeRate() * deltaTime
   );
   sonarSystem.feedbackTimer = Math.max(0, sonarSystem.feedbackTimer - deltaTime);
   sonarSystem.statusTimer = Math.max(0, sonarSystem.statusTimer - deltaTime);
@@ -1271,14 +1543,15 @@ function updateSonar(deltaTime) {
           echoOffsetX: Math.sin(noiseSeed * 0.71) * echoError,
           echoOffsetY: Math.cos(noiseSeed * 0.93) * echoError,
           distance: Math.round(distance / 10) * 10,
-          label: target.entity.label || target.id,
-          duration: SONAR_CONFIG.detectionDuration,
-          timer: SONAR_CONFIG.detectionDuration
+          label: getSonarIdentificationLabel(target),
+          duration: getSonarDetectionDuration(),
+          timer: getSonarDetectionDuration()
         });
         if (target.type === "hidden") {
           sonarSystem.discoveredObjects.add(target.id);
           revealNavigationArea(target.x, target.y, 72);
           setSonarStatus(`DISCOVERED // ${target.entity.label}`, 4);
+          awardOptionalDiscoveryCredits(target.id);
           playGameSound("discovery");
         }
       }
@@ -1297,7 +1570,7 @@ function updateSonar(deltaTime) {
       if (
         nearestDistance <= wave.radius &&
         nearestDistance >= wave.previousRadius &&
-        nearestDistance <= SONAR_CONFIG.range
+        nearestDistance <= wave.range
       ) {
         wave.revealedPathIds.add(pathway.id);
         sonarSystem.revealedPathways.push({
@@ -1642,6 +1915,81 @@ function playGameSound(kind) {
   oscillator.stop(now + sound.duration + 0.02);
 }
 
+function getEquipmentUpgradeStatus(upgrade) {
+  const level = getEquipmentLevel(upgrade.id);
+  const unlocked = equipmentSystem.highestMissionCompleted >= upgrade.unlockAfterMission;
+  const maxed = level >= upgrade.costs.length;
+  return {
+    level,
+    unlocked,
+    maxed,
+    cost: maxed ? 0 : upgrade.costs[level]
+  };
+}
+
+function purchaseEquipmentUpgrade(id) {
+  const upgrade = EQUIPMENT_UPGRADES.find((entry) => entry.id === id);
+  if (!upgrade) return false;
+
+  const status = getEquipmentUpgradeStatus(upgrade);
+  if (!status.unlocked) {
+    setEquipmentNotification(`LOCKED // CLEAR MISSION ${upgrade.unlockAfterMission}`);
+    playGameSound("warning");
+    return false;
+  }
+  if (status.maxed) {
+    setEquipmentNotification("UPGRADE ALREADY AT MAXIMUM LEVEL");
+    playGameSound("warning");
+    return false;
+  }
+  if (equipmentSystem.credits < status.cost) {
+    setEquipmentNotification(`INSUFFICIENT CREDITS // NEED ${status.cost - equipmentSystem.credits} MORE`);
+    playGameSound("warning");
+    return false;
+  }
+
+  const previousCredits = equipmentSystem.credits;
+  const previousLevel = status.level;
+  const previousSonarEnergy = sonarSystem.energy;
+  const previousBattery = emergencyPowerSystem.battery;
+  const previousSonarCapacity = getSonarEnergyCapacity();
+  const previousBatteryCapacity = getBackupBatteryCapacity();
+
+  equipmentSystem.credits -= status.cost;
+  equipmentSystem.levels[id] = status.level + 1;
+  if (id === "capacitor") {
+    sonarSystem.energy = Math.min(
+      getSonarEnergyCapacity(),
+      sonarSystem.energy + getSonarEnergyCapacity() - previousSonarCapacity
+    );
+    emergencyPowerSystem.battery = Math.min(
+      getBackupBatteryCapacity(),
+      emergencyPowerSystem.battery + getBackupBatteryCapacity() - previousBatteryCapacity
+    );
+  }
+
+  if (!saveEquipmentProgression()) {
+    equipmentSystem.credits = previousCredits;
+    equipmentSystem.levels[id] = previousLevel;
+    sonarSystem.energy = previousSonarEnergy;
+    emergencyPowerSystem.battery = previousBattery;
+    setEquipmentNotification("SAVE FAILED // PURCHASE CANCELLED");
+    return false;
+  }
+
+  setEquipmentNotification(`UPGRADE INSTALLED // ${upgrade.name} L${status.level + 1}`);
+  playGameSound("select");
+  return true;
+}
+
+function returnFromEquipmentMenu() {
+  const targetScreen = ["mainMenu", "pause", "gameplay"].includes(equipmentSystem.returnScreen)
+    ? equipmentSystem.returnScreen
+    : "mainMenu";
+  setMenuScreen(targetScreen);
+  if (targetScreen === "gameplay") clearKeys();
+}
+
 function getMenuOptions() {
   const audioLabel = audioSystem.available
     ? `AUDIO: ${audioSystem.muted ? "OFF" : "ON"} (U)`
@@ -1650,6 +1998,7 @@ function getMenuOptions() {
   if (menuSystem.screen === "mainMenu") {
     return [
       { label: "START GAME", action: "startGame" },
+      { label: "EQUIPMENT", action: "equipment" },
       { label: "INSTRUCTIONS", action: "instructions" },
       { label: "CREDITS", action: "credits" },
       { label: audioLabel, action: "toggleAudio" }
@@ -1659,8 +2008,19 @@ function getMenuOptions() {
     return [
       { label: "RESUME", action: "resume" },
       { label: "RESTART MISSION", action: "restartMission" },
+      { label: "EQUIPMENT", action: "equipment" },
       { label: "MAIN MENU", action: "mainMenu" },
       { label: audioLabel, action: "toggleAudio" }
+    ];
+  }
+  if (menuSystem.screen === "equipment") {
+    return [
+      ...EQUIPMENT_UPGRADES.map((upgrade) => ({
+        label: upgrade.name,
+        action: "purchaseEquipment",
+        id: upgrade.id
+      })),
+      { label: "BACK", action: "backEquipment" }
     ];
   }
   return [{ label: "BACK TO MENU", action: "back" }];
@@ -1697,13 +2057,22 @@ function activateMenuOption(index) {
   const option = getMenuOptions()[index];
   if (!option) return;
 
-  if (option.action !== "toggleAudio") playGameSound("select");
+  if (!["toggleAudio", "purchaseEquipment"].includes(option.action)) {
+    playGameSound("select");
+  }
   if (option.action === "startGame") {
     startGameFromMenu();
   } else if (option.action === "instructions") {
     setMenuScreen("instructions");
   } else if (option.action === "credits") {
     setMenuScreen("credits");
+  } else if (option.action === "equipment") {
+    equipmentSystem.returnScreen = menuSystem.screen;
+    setMenuScreen("equipment");
+  } else if (option.action === "purchaseEquipment") {
+    purchaseEquipmentUpgrade(option.id);
+  } else if (option.action === "backEquipment") {
+    returnFromEquipmentMenu();
   } else if (option.action === "resume") {
     setMenuScreen("gameplay");
     clearKeys();
@@ -1765,8 +2134,170 @@ function drawMenuButton(label, index, x, y, width, height) {
   ctx.restore();
 }
 
+function drawEquipmentScreen() {
+  const panel = { x: 54, y: 38, width: 792, height: 474 };
+  menuSystem.buttonRects = [];
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, menuSystem.transitionTimer / 0.24);
+  ctx.fillStyle = "rgba(1, 8, 18, 0.76)";
+  ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
+  ctx.fillStyle = "rgba(3, 17, 32, 0.98)";
+  ctx.strokeStyle = "rgba(54, 185, 218, 0.82)";
+  ctx.lineWidth = 1.5;
+  drawRoundedRectPath(panel.x, panel.y, panel.width, panel.height, 9);
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.font = 'bold 16px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#e3f9ff";
+  ctx.fillText("FIELD EQUIPMENT // SYSTEMS BAY", CANVAS_WIDTH / 2, 67);
+  ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#8effd0";
+  ctx.fillText(`AVAILABLE CREDITS // ${equipmentSystem.credits} CR`, CANVAS_WIDTH / 2, 91);
+  ctx.font = '7px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#8ab8ca";
+  ctx.fillText(
+    `SONAR ${Math.round(sonarSystem.energy)}/${getSonarEnergyCapacity()}  //  BACKUP ${Math.round(emergencyPowerSystem.battery)}/${getBackupBatteryCapacity()}  //  MOVE ${Math.round(player.speed * (1 + getEquipmentLevel("pressureSuit") * 0.05))} PX/S`,
+    CANVAS_WIDTH / 2,
+    108
+  );
+
+  const options = getMenuOptions();
+  const rowX = panel.x + 22;
+  const rowWidth = panel.width - 44;
+  const rowHeight = 58;
+  const rowGap = 7;
+  const firstRowY = 125;
+  for (let index = 0; index < EQUIPMENT_UPGRADES.length; index += 1) {
+    const upgrade = EQUIPMENT_UPGRADES[index];
+    const status = getEquipmentUpgradeStatus(upgrade);
+    const selected = index === menuSystem.selectedIndex || index === menuSystem.hoveredIndex;
+    const rowY = firstRowY + index * (rowHeight + rowGap);
+    const accent = selected ? "#83e6ff" : status.unlocked ? "#6baabd" : "#59717c";
+    menuSystem.buttonRects.push({
+      x: rowX,
+      y: rowY,
+      width: rowWidth,
+      height: rowHeight,
+      index
+    });
+
+    ctx.fillStyle = selected ? "rgba(16, 55, 75, 0.94)" : "rgba(7, 27, 44, 0.88)";
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = selected ? 1.4 : 0.8;
+    drawRoundedRectPath(rowX, rowY, rowWidth, rowHeight, 5);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.save();
+    ctx.translate(rowX + 26, rowY + rowHeight / 2);
+    ctx.strokeStyle = status.unlocked ? "#68e5ff" : "#627b87";
+    ctx.fillStyle = status.unlocked ? "rgba(57, 193, 224, 0.2)" : "rgba(81, 102, 113, 0.18)";
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.arc(0, 0, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    if (upgrade.id === "sonarArray") {
+      ctx.beginPath();
+      ctx.arc(0, 0, 4, 0, Math.PI * 2);
+      ctx.moveTo(-9, 0);
+      ctx.arc(0, 0, 9, Math.PI * 0.8, Math.PI * 1.2);
+      ctx.moveTo(9, 0);
+      ctx.arc(0, 0, 9, -Math.PI * 0.2, Math.PI * 0.2);
+      ctx.stroke();
+    } else if (upgrade.id === "echoAnalyzer") {
+      ctx.strokeRect(-6, -6, 12, 12);
+      ctx.beginPath();
+      ctx.moveTo(-3, 0);
+      ctx.lineTo(3, 0);
+      ctx.moveTo(0, -3);
+      ctx.lineTo(0, 3);
+      ctx.stroke();
+    } else if (upgrade.id === "capacitor") {
+      ctx.strokeRect(-5, -8, 10, 16);
+      ctx.beginPath();
+      ctx.moveTo(-2, -3);
+      ctx.lineTo(2, -3);
+      ctx.moveTo(-2, 3);
+      ctx.lineTo(2, 3);
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(0, -8);
+      ctx.lineTo(7, -5);
+      ctx.lineTo(6, 4);
+      ctx.lineTo(0, 8);
+      ctx.lineTo(-6, 4);
+      ctx.lineTo(-7, -5);
+      ctx.closePath();
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    ctx.textAlign = "left";
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.fillStyle = status.unlocked ? "#e1faff" : "#91a7b0";
+    ctx.fillText(upgrade.name, rowX + 48, rowY + 13);
+    ctx.font = '6.5px Consolas, "Courier New", monospace';
+    ctx.fillStyle = "#a9c8d8";
+    ctx.fillText(upgrade.description, rowX + 48, rowY + 27);
+    ctx.fillStyle = status.unlocked ? "#7ee6ff" : "#ffca65";
+    const nextEffect = upgrade.effects[Math.min(status.level, upgrade.effects.length - 1)];
+    const rowDetail = status.maxed
+      ? `${nextEffect} // MAX LEVEL`
+      : status.unlocked
+        ? `NEXT: ${nextEffect}`
+        : `LOCKED // CLEAR MISSION ${upgrade.unlockAfterMission}`;
+    ctx.fillText(rowDetail, rowX + 48, rowY + 42);
+
+    ctx.textAlign = "right";
+    ctx.font = 'bold 8px Consolas, "Courier New", monospace';
+    ctx.fillStyle = status.level > 0 ? "#8effd0" : "#b8ecff";
+    ctx.fillText(`LV ${status.level}/${upgrade.costs.length}`, rowX + rowWidth - 12, rowY + 18);
+    ctx.font = '7px Consolas, "Courier New", monospace';
+    ctx.fillStyle = status.maxed ? "#8effd0" : status.unlocked ? "#ffdc93" : "#849ba6";
+    ctx.fillText(
+      status.maxed ? "MAXED" : status.unlocked ? `${status.cost} CR // ENTER` : "LOCKED",
+      rowX + rowWidth - 12,
+      rowY + 39
+    );
+  }
+
+  const backIndex = EQUIPMENT_UPGRADES.length;
+  const backY = firstRowY + EQUIPMENT_UPGRADES.length * (rowHeight + rowGap) + 1;
+  const backWidth = 150;
+  const backX = (CANVAS_WIDTH - backWidth) / 2;
+  menuSystem.buttonRects.push({
+    x: backX,
+    y: backY,
+    width: backWidth,
+    height: 30,
+    index: backIndex
+  });
+  drawMenuButton(options[backIndex].label, backIndex, backX, backY, backWidth, 30);
+
+  ctx.textAlign = "center";
+  ctx.font = '6px Consolas, "Courier New", monospace';
+  ctx.fillStyle = equipmentSystem.notificationTimer > 0 ? "#8effd0" : "#7da5b7";
+  ctx.fillText(
+    equipmentSystem.notificationTimer > 0
+      ? equipmentSystem.notification
+      : "CREDITS // FIRST MISSION CLEAR + OPTIONAL DEEP-SCAN DISCOVERIES  //  ESC BACK",
+    CANVAS_WIDTH / 2,
+    panel.y + panel.height - 8
+  );
+  ctx.restore();
+}
+
 function drawMenuScreen() {
   const screen = menuSystem.screen;
+  if (screen === "equipment") {
+    drawEquipmentScreen();
+    return;
+  }
   const panel = screen === "instructions"
     ? { x: 190, y: 58, width: 520, height: 434 }
     : screen === "credits"
@@ -1945,6 +2476,8 @@ window.addEventListener(
         menuSystem.screen === "credits"
       ) {
         setMenuScreen("mainMenu");
+      } else if (menuSystem.screen === "equipment") {
+        returnFromEquipmentMenu();
       }
       event.preventDefault();
       return;
@@ -2103,6 +2636,7 @@ function updateEmergencyPower(deltaTime) {
       emergencyPowerSystem.failureRemaining - deltaTime
     );
     if (emergencyPowerSystem.backupActive) {
+      const backupEfficiency = 1 - getEquipmentLevel("capacitor") * 0.035;
       const drainRate = Math.max(
         2,
         emergencyPowerSystem.backupDrainRate -
@@ -2111,7 +2645,7 @@ function updateEmergencyPower(deltaTime) {
       const batteryBeforeDrain = emergencyPowerSystem.battery;
       emergencyPowerSystem.battery = Math.max(
         0,
-        emergencyPowerSystem.battery - drainRate * deltaTime
+        emergencyPowerSystem.battery - drainRate * backupEfficiency * deltaTime
       );
       if (
         !missionPerformance.result &&
@@ -2144,10 +2678,11 @@ function updateEmergencyPower(deltaTime) {
     );
     const generatorCount = getActiveEmergencyGeneratorCount();
     emergencyPowerSystem.battery = Math.min(
-      emergencyPowerSystem.batteryCapacity,
+      getBackupBatteryCapacity(),
       emergencyPowerSystem.battery +
         (emergencyPowerSystem.batteryRechargeRate +
-          generatorCount * emergencyPowerSystem.generatorRechargeRate) * deltaTime
+          generatorCount * emergencyPowerSystem.generatorRechargeRate +
+          getEquipmentLevel("capacitor") * 0.6) * deltaTime
     );
 
     const gameIsActive =
@@ -2654,7 +3189,7 @@ function drawPowerStatusIndicator() {
   ctx.fillText(supplyStatus, 815, 76);
   ctx.fillStyle = "#b8ecff";
   ctx.fillText(
-    `BATTERY LEVEL: ${Math.round(emergencyPowerSystem.battery)}%`,
+    `BATTERY: ${Math.round(emergencyPowerSystem.battery)}/${getBackupBatteryCapacity()}`,
     815,
     91
   );
@@ -2765,7 +3300,7 @@ function resetPlayerStatus(resetMissionLayout = false) {
   const wasLevelComplete = gameState.gameStatus === "levelComplete";
   const wasCampaignComplete = gameState.gameStatus === "campaignComplete";
 
-  sonarSystem.energy = 100;
+  sonarSystem.energy = getSonarEnergyCapacity();
   sonarSystem.cooldownRemaining = 0;
   sonarSystem.mode = "standard";
   sonarSystem.waves = [];
@@ -2822,7 +3357,7 @@ function resetPlayerStatus(resetMissionLayout = false) {
   powerSystem.feedbackMessage = null;
   powerSystem.feedbackQueue = [];
   powerSystem.feedbackTimer = 0;
-  emergencyPowerSystem.battery = emergencyPowerSystem.batteryCapacity;
+  emergencyPowerSystem.battery = getBackupBatteryCapacity();
   emergencyPowerSystem.failureActive = false;
   emergencyPowerSystem.failureRemaining = 0;
   emergencyPowerSystem.failureCountdown = 26;
@@ -3176,6 +3711,7 @@ function finalizeMissionPerformance() {
     ratingPoints: rating.points,
     message: rating.message
   };
+  awardMissionCompletionCredits(record);
   const existingIndex = missionPerformance.completedMissions.findIndex(
     (completedMission) => completedMission.level === record.level
   );
@@ -3483,6 +4019,10 @@ function updateNavigationMap(deltaTime) {
 
 // 5. UPDATE LOGIC (State & Movement)
 function update(deltaTime) {
+  equipmentSystem.notificationTimer = Math.max(
+    0,
+    equipmentSystem.notificationTimer - deltaTime
+  );
   if (menuSystem.screen !== "gameplay") {
     menuSystem.animationTime += deltaTime;
     menuSystem.transitionTimer = Math.min(0.24, menuSystem.transitionTimer + deltaTime);
@@ -3584,8 +4124,12 @@ function update(deltaTime) {
     (torqueSystem.currentTorque - torqueSystem.baseTorque) /
       (torqueSystem.peakTorque - torqueSystem.baseTorque)
   );
+  const suitLevel = getEquipmentLevel("pressureSuit");
   const effectiveSpeed =
-    player.speed * (1 - 0.14 * currentSurge) * (1 - pressureSystem.movementResistance);
+    player.speed *
+    (1 + suitLevel * 0.05) *
+    (1 - 0.14 * currentSurge) *
+    (1 - pressureSystem.movementResistance);
   let driftX = 0;
   let driftY = 0;
 
@@ -3721,12 +4265,18 @@ function updatePressureSystem(deltaTime) {
       : 24;
 
   const pressureDelta = pressureSystem.targetPressure - pressureSystem.currentPressure;
-  const adjustmentRate = pressureDelta > 0 ? pressureSystem.riseRate : pressureSystem.recoveryRate;
+  const recoveryRate =
+    pressureSystem.recoveryRate * (1 + getEquipmentLevel("pressureSuit") * 0.15);
+  const adjustmentRate = pressureDelta > 0 ? pressureSystem.riseRate : recoveryRate;
   pressureSystem.currentPressure +=
     Math.sign(pressureDelta) * Math.min(Math.abs(pressureDelta), adjustmentRate * deltaTime);
-  pressureSystem.movementResistance = Math.min(
+  const baseMovementResistance = Math.min(
     0.24,
     Math.max(0, (pressureSystem.currentPressure - 45) * 0.0048)
+  );
+  pressureSystem.movementResistance = Math.min(
+    0.24,
+    baseMovementResistance * (1 - getEquipmentLevel("pressureSuit") * 0.08)
   );
   gameState.pressure = Math.round(pressureSystem.currentPressure);
 }
@@ -6133,7 +6683,9 @@ function drawSonarEffects() {
   for (const detection of sonarSystem.detections) {
     const position = getSonarDetectionPosition(detection);
     const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 9);
-    const alpha = Math.min(1, detection.timer / detection.duration);
+    const analyzerLevel = getEquipmentLevel("echoAnalyzer");
+    const alpha =
+      Math.min(1, detection.timer / detection.duration) * (0.78 + analyzerLevel * 0.07);
     ctx.save();
     ctx.translate(detection.echoOffsetX || 0, detection.echoOffsetY || 0);
     ctx.globalAlpha = alpha;
@@ -6143,10 +6695,10 @@ function drawSonarEffects() {
         ? "#ffd27b"
         : "#5edbff";
     ctx.shadowColor = detectionColor;
-    ctx.shadowBlur = 9;
+    ctx.shadowBlur = 9 + analyzerLevel * 2;
     ctx.strokeStyle = detectionColor;
     ctx.fillStyle = `${detectionColor}22`;
-    ctx.lineWidth = 1.8;
+    ctx.lineWidth = 1.8 + analyzerLevel * 0.25;
 
     if (detection.type === "current") {
       const zone = detection.entity;
@@ -7003,7 +7555,7 @@ function drawMissionSummary() {
   );
   drawMissionSummaryStat(
     "BACKUP POWER",
-    `${backupTime}s / ${backupEnergy}%`,
+    `${backupTime}s / ${backupEnergy} units`,
     rightX,
     rowYs[3],
     columnWidth,
@@ -7042,8 +7594,19 @@ function drawMissionSummary() {
   ctx.fillText(campaignRanks, CANVAS_WIDTH / 2, panel.y + 398);
 
   ctx.font = 'bold 9px Consolas, "Courier New", monospace';
+  ctx.fillStyle = "#8effd0";
+  ctx.fillText(
+    `EQUIPMENT PAYOUT // +${record.creditsEarned || 0} CR // WALLET ${equipmentSystem.credits}`,
+    CANVAS_WIDTH / 2,
+    panel.y + 410
+  );
+  if (record.newEquipmentAvailable) {
+    ctx.font = 'bold 7px Consolas, "Courier New", monospace';
+    ctx.fillText("NEW EQUIPMENT UNLOCKED // VISIT THE SYSTEMS BAY", CANVAS_WIDTH / 2, panel.y + 422);
+  }
+  ctx.font = 'bold 8px Consolas, "Courier New", monospace';
   ctx.fillStyle = "#e2f8ff";
-  ctx.fillText(continuePrompt, CANVAS_WIDTH / 2, panel.y + 417);
+  ctx.fillText(continuePrompt, CANVAS_WIDTH / 2, panel.y + 438);
   ctx.restore();
 }
 
@@ -7057,10 +7620,14 @@ function drawSonarHUD() {
     : isRecharging
       ? sonarSystem.cooldownRemaining > 0
         ? `COOLDOWN ${Math.ceil(sonarSystem.cooldownRemaining)}s`
-        : `NEED ${modeConfig.energyCost}% ENERGY`
+        : `NEED ${modeConfig.energyCost} UNITS`
       : "SONAR READY";
   const statusColor = isScanning ? "#83e6ff" : isRecharging ? "#ffca65" : "#8effd0";
-  const energyPercentage = Math.round(sonarSystem.energy);
+  const energyCapacity = getSonarEnergyCapacity();
+  const energyPercentage = energyCapacity > 0
+    ? sonarSystem.energy / energyCapacity
+    : 0;
+  const energyLabel = `${Math.round(sonarSystem.energy)}/${energyCapacity}`;
   let nearestDetection = null;
   let nearestDistance = Infinity;
   for (const detection of sonarSystem.detections) {
@@ -7091,12 +7658,12 @@ function drawSonarHUD() {
 
   ctx.font = '7px Consolas, "Courier New", monospace';
   ctx.fillStyle = "#b8ecff";
-  ctx.fillText(`ENERGY ${energyPercentage}%`, 27, 70);
+  ctx.fillText(`ENERGY ${energyLabel}`, 27, 70);
   ctx.fillStyle = "rgba(102, 144, 164, 0.45)";
   drawRoundedRectPath(101, 67, 53, 6, 2);
   ctx.fill();
   ctx.fillStyle = statusColor;
-  drawRoundedRectPath(101, 67, 53 * sonarSystem.energy / 100, 6, 2);
+  drawRoundedRectPath(101, 67, 53 * energyPercentage, 6, 2);
   ctx.fill();
   ctx.fillStyle = statusColor;
   ctx.fillText(status, 27, 81);
@@ -7363,4 +7930,5 @@ function gameLoop(timestamp = performance.now()) {
   requestAnimationFrame(gameLoop);
 }
 
+loadEquipmentProgression();
 requestAnimationFrame(gameLoop);
