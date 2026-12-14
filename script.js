@@ -307,6 +307,52 @@ const spotlight = {
 };
 
 // Patrolling robotic security sentries (Phase 6)
+const SENTRY_STATE_VISUALS = {
+  patrol: {
+    label: "PATROL",
+    color: "#72dfff",
+    zoneFill: "rgba(72, 191, 255, 0.035)",
+    zoneStroke: "rgba(100, 211, 255, 0.34)"
+  },
+  suspicious: {
+    label: "SUSPICIOUS",
+    color: "#ffca65",
+    zoneFill: "rgba(255, 190, 72, 0.07)",
+    zoneStroke: "rgba(255, 202, 101, 0.62)"
+  },
+  alert: {
+    label: "ALERT",
+    color: "#ff596d",
+    zoneFill: "rgba(255, 62, 82, 0.1)",
+    zoneStroke: "rgba(255, 85, 104, 0.8)"
+  },
+  search: {
+    label: "SEARCH",
+    color: "#c29aff",
+    zoneFill: "rgba(164, 120, 255, 0.065)",
+    zoneStroke: "rgba(194, 154, 255, 0.62)"
+  },
+  return: {
+    label: "RETURN",
+    color: "#83ffd2",
+    zoneFill: "rgba(90, 255, 195, 0.04)",
+    zoneStroke: "rgba(131, 255, 210, 0.46)"
+  }
+};
+
+const SECURITY_CONFIG = {
+  suspiciousThreshold: 0.18,
+  alertThreshold: 0.92,
+  alertMemory: 2.2,
+  suspicionDuration: 3.8,
+  searchDuration: 4.5,
+  sharedAlertRange: 430
+};
+
+const securitySystem = {
+  warningMessage: ""
+};
+
 const SENTRIES = [
   {
     id: "SENTRY-01",
@@ -325,7 +371,22 @@ const SENTRIES = [
     progress: 0,
     initialProgress: 0,
     angle: 0,
-    playerDetected: false
+    playerDetected: false,
+    state: "patrol",
+    awareness: 0,
+    stateTimer: 0,
+    alertTimer: 0,
+    searchTimer: 0,
+    lastKnownPlayerX: 305,
+    lastKnownPlayerY: 204,
+    patrolAnchorProgress: 0,
+    investigateProgress: 0,
+    coordinationTimer: 0,
+    sharedAlertPending: false,
+    sharedTargetX: 0,
+    sharedTargetY: 0,
+    alertIsShared: false,
+    sonarSignalCooldown: 0
   },
   {
     id: "SENTRY-02",
@@ -344,7 +405,22 @@ const SENTRIES = [
     progress: 240,
     initialProgress: 240,
     angle: -Math.PI / 2,
-    playerDetected: false
+    playerDetected: false,
+    state: "patrol",
+    awareness: 0,
+    stateTimer: 0,
+    alertTimer: 0,
+    searchTimer: 0,
+    lastKnownPlayerX: 805,
+    lastKnownPlayerY: 455,
+    patrolAnchorProgress: 240,
+    investigateProgress: 240,
+    coordinationTimer: 0,
+    sharedAlertPending: false,
+    sharedTargetX: 0,
+    sharedTargetY: 0,
+    alertIsShared: false,
+    sonarSignalCooldown: 0
   }
 ];
 
@@ -2810,10 +2886,11 @@ function resetPlayerStatus(resetMissionLayout = false) {
       sentry.x = sentry.startX + segmentX * progressRatio;
       sentry.y = sentry.startY + segmentY * progressRatio;
       sentry.angle = Math.atan2(segmentY * sentry.direction, segmentX * sentry.direction);
-      sentry.playerDetected = false;
     }
-    sentryAlertActive = false;
   }
+  for (const sentry of SENTRIES) resetSentryBehavior(sentry);
+  sentryAlertActive = false;
+  securitySystem.warningMessage = "";
   resetMissionPerformance();
   resetBossChallenge();
 }
@@ -3733,67 +3810,472 @@ function applyPlayerDamage(amount) {
   return true;
 }
 
-function updateSentries(deltaTime) {
-  let anyDetected = false;
+function getSentryAdaptiveFactor() {
+  const mission = LEVEL_OBJECTIVES[gameState.currentLevel - 1];
+  if (!mission || mission.objectives.length === 0) return 0;
 
-  for (const sentry of SENTRIES) {
-    const segDx = sentry.endX - sentry.startX;
-    const segDy = sentry.endY - sentry.startY;
-    const segLen = Math.hypot(segDx, segDy);
+  const levelProgress = (gameState.currentLevel - 1) / Math.max(1, TOTAL_LEVELS - 1);
+  const objectiveProgress = missionPerformance.objectivesCompleted / mission.objectives.length;
+  return Math.min(0.12, levelProgress * 0.06 + objectiveProgress * 0.06);
+}
 
-    if (segLen > 0) {
-      const ux = segDx / segLen;
-      const uy = segDy / segLen;
+function resetSentryBehavior(sentry) {
+  sentry.state = "patrol";
+  sentry.awareness = 0;
+  sentry.stateTimer = 0;
+  sentry.alertTimer = 0;
+  sentry.searchTimer = 0;
+  sentry.lastKnownPlayerX = sentry.x;
+  sentry.lastKnownPlayerY = sentry.y;
+  sentry.patrolAnchorProgress = sentry.progress;
+  sentry.investigateProgress = sentry.progress;
+  sentry.coordinationTimer = 0;
+  sentry.sharedAlertPending = false;
+  sentry.sharedTargetX = sentry.x;
+  sentry.sharedTargetY = sentry.y;
+  sentry.alertIsShared = false;
+  sentry.sonarSignalCooldown = 0;
+  sentry.playerDetected = false;
+}
 
-      let nextProgress = sentry.progress + sentry.speed * sentry.direction * deltaTime;
+function segmentIntersectsRect(x1, y1, x2, y2, rectX, rectY, rectWidth, rectHeight) {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  let minT = 0;
+  let maxT = 1;
 
-      // Reverse direction smoothly at patrol boundaries
-      if (nextProgress >= segLen) {
-        nextProgress = segLen;
-        sentry.direction = -1;
-      } else if (nextProgress <= 0) {
-        nextProgress = 0;
-        sentry.direction = 1;
-      }
-
-      const candX = sentry.startX + ux * nextProgress;
-      const candY = sentry.startY + uy * nextProgress;
-
-      // Guard against corridor walls and playfield boundaries
-      const insideBounds =
-        candX >= PLAY_BOUNDS.left + sentry.radius &&
-        candX <= PLAY_BOUNDS.right - sentry.radius &&
-        candY >= PLAY_BOUNDS.top + sentry.radius &&
-        candY <= PLAY_BOUNDS.bottom - sentry.radius;
-
-      if (insideBounds && !isCollidingWithWalls(candX, candY, sentry.radius)) {
-        sentry.progress = nextProgress;
-        sentry.x = candX;
-        sentry.y = candY;
-      } else {
-        sentry.direction *= -1;
-      }
-
-      sentry.angle = Math.atan2(uy * sentry.direction, ux * sentry.direction);
+  if (Math.abs(dx) < 0.0001) {
+    if (x1 < rectX || x1 > rectX + rectWidth) return false;
+  } else {
+    let firstT = (rectX - x1) / dx;
+    let secondT = (rectX + rectWidth - x1) / dx;
+    if (firstT > secondT) {
+      const swap = firstT;
+      firstT = secondT;
+      secondT = swap;
     }
+    minT = Math.max(minT, firstT);
+    maxT = Math.min(maxT, secondT);
+    if (minT > maxT) return false;
+  }
 
-    // Detection radius check
-    const dx = player.x - sentry.x;
-    const dy = player.y - sentry.y;
-    const dist = Math.hypot(dx, dy);
-
-    sentry.playerDetected = dist <= sentry.detectionRadius;
-    if (sentry.playerDetected) {
-      anyDetected = true;
+  if (Math.abs(dy) < 0.0001) {
+    if (y1 < rectY || y1 > rectY + rectHeight) return false;
+  } else {
+    let firstT = (rectY - y1) / dy;
+    let secondT = (rectY + rectHeight - y1) / dy;
+    if (firstT > secondT) {
+      const swap = firstT;
+      firstT = secondT;
+      secondT = swap;
     }
+    minT = Math.max(minT, firstT);
+    maxT = Math.min(maxT, secondT);
+    if (minT > maxT) return false;
+  }
 
-    // Sentry-player physical collision -> reduce playerHealth with brief cooldown
-    if (dist <= player.radius + sentry.radius) {
-      applyPlayerDamage(20);
+  return maxT >= 0 && minT <= 1;
+}
+
+function hasSentryLineOfSight(sentry, targetX, targetY) {
+  for (const wall of CORRIDOR_WALLS) {
+    if (
+      !wall.hidden &&
+      segmentIntersectsRect(
+        sentry.x,
+        sentry.y,
+        targetX,
+        targetY,
+        wall.x,
+        wall.y,
+        wall.w,
+        wall.h
+      )
+    ) {
+      return false;
     }
   }
 
-  sentryAlertActive = anyDetected;
+  for (const gate of HYDRAULIC_GATES) {
+    const panelTop = gate.y - gate.anim * (gate.h + player.radius + 4);
+    const panelBottom = Math.min(gate.y + gate.h, panelTop + gate.h - 4);
+    const visibleTop = Math.max(gate.y, panelTop);
+    if (
+      panelBottom > visibleTop &&
+      segmentIntersectsRect(
+        sentry.x,
+        sentry.y,
+        targetX,
+        targetY,
+        gate.x,
+        visibleTop,
+        gate.w,
+        panelBottom - visibleTop
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function getSentryRouteProgress(sentry, targetX, targetY) {
+  const dx = sentry.endX - sentry.startX;
+  const dy = sentry.endY - sentry.startY;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared === 0) return 0;
+  const projection = Math.max(
+    0,
+    Math.min(
+      1,
+      ((targetX - sentry.startX) * dx + (targetY - sentry.startY) * dy) /
+        lengthSquared
+    )
+  );
+  return projection * Math.sqrt(lengthSquared);
+}
+
+function setSentryRouteProgress(sentry, progress) {
+  const dx = sentry.endX - sentry.startX;
+  const dy = sentry.endY - sentry.startY;
+  const length = Math.hypot(dx, dy);
+  if (length === 0) return true;
+
+  const nextProgress = Math.max(0, Math.min(length, progress));
+  const x = sentry.startX + (dx / length) * nextProgress;
+  const y = sentry.startY + (dy / length) * nextProgress;
+  const insideBounds =
+    x >= PLAY_BOUNDS.left + sentry.radius &&
+    x <= PLAY_BOUNDS.right - sentry.radius &&
+    y >= PLAY_BOUNDS.top + sentry.radius &&
+    y <= PLAY_BOUNDS.bottom - sentry.radius;
+  if (!insideBounds || isCollidingWithWalls(x, y, sentry.radius)) return false;
+
+  sentry.progress = nextProgress;
+  sentry.x = x;
+  sentry.y = y;
+  return true;
+}
+
+function advanceSentryPatrol(sentry, deltaTime, speedMultiplier = 1) {
+  const length = Math.hypot(sentry.endX - sentry.startX, sentry.endY - sentry.startY);
+  if (length === 0) return;
+
+  let nextProgress = sentry.progress + sentry.speed * speedMultiplier * sentry.direction * deltaTime;
+  if (nextProgress >= length) {
+    nextProgress = length;
+    sentry.direction = -1;
+  } else if (nextProgress <= 0) {
+    nextProgress = 0;
+    sentry.direction = 1;
+  }
+
+  if (!setSentryRouteProgress(sentry, nextProgress)) {
+    sentry.direction *= -1;
+  }
+  sentry.angle = Math.atan2(
+    (sentry.endY - sentry.startY) * sentry.direction,
+    (sentry.endX - sentry.startX) * sentry.direction
+  );
+}
+
+function moveSentryToProgress(sentry, targetProgress, deltaTime, speedMultiplier) {
+  const length = Math.hypot(sentry.endX - sentry.startX, sentry.endY - sentry.startY);
+  const target = Math.max(0, Math.min(length, targetProgress));
+  const difference = target - sentry.progress;
+  if (Math.abs(difference) <= 0.5) return true;
+
+  const step = sentry.speed * speedMultiplier * deltaTime;
+  const nextProgress = Math.abs(difference) <= step
+    ? target
+    : sentry.progress + Math.sign(difference) * step;
+  sentry.direction = Math.sign(difference);
+  if (!setSentryRouteProgress(sentry, nextProgress)) return false;
+  sentry.angle = Math.atan2(
+    (sentry.endY - sentry.startY) * sentry.direction,
+    (sentry.endX - sentry.startX) * sentry.direction
+  );
+  return nextProgress === target;
+}
+
+function turnSentryToward(sentry, targetAngle, deltaTime, turnRate = 4) {
+  const difference = Math.atan2(
+    Math.sin(targetAngle - sentry.angle),
+    Math.cos(targetAngle - sentry.angle)
+  );
+  sentry.angle += difference * Math.min(1, deltaTime * turnRate);
+}
+
+function setSentryState(sentry, state) {
+  if (sentry.state === state) return;
+  if (state === "suspicious" && ["patrol", "return"].includes(sentry.state)) {
+    sentry.patrolAnchorProgress = sentry.progress;
+  }
+  sentry.state = state;
+  if (state === "patrol") {
+    sentry.awareness = Math.min(sentry.awareness, 0.12);
+    sentry.playerDetected = false;
+    sentry.alertIsShared = false;
+    sentry.sharedAlertPending = false;
+  } else if (state === "return") {
+    sentry.playerDetected = false;
+    sentry.alertIsShared = false;
+    sentry.sharedAlertPending = false;
+  }
+}
+
+function beginSentrySuspicion(sentry, targetX, targetY, duration = SECURITY_CONFIG.suspicionDuration) {
+  if (sentry.state === "alert" || sentry.state === "search") return;
+  setSentryState(sentry, "suspicious");
+  sentry.lastKnownPlayerX = targetX;
+  sentry.lastKnownPlayerY = targetY;
+  sentry.investigateProgress = getSentryRouteProgress(sentry, targetX, targetY);
+  sentry.stateTimer = Math.max(sentry.stateTimer, duration);
+  sentry.awareness = Math.max(sentry.awareness, SECURITY_CONFIG.suspiciousThreshold);
+}
+
+function beginSentrySearch(sentry, adaptiveFactor) {
+  setSentryState(sentry, "search");
+  sentry.investigateProgress = getSentryRouteProgress(
+    sentry,
+    sentry.lastKnownPlayerX,
+    sentry.lastKnownPlayerY
+  );
+  sentry.searchTimer = SECURITY_CONFIG.searchDuration + adaptiveFactor * 3;
+}
+
+function beginSentryReturn(sentry) {
+  setSentryState(sentry, "return");
+  sentry.stateTimer = 0;
+}
+
+function getSentrySonarSignal(sentry) {
+  for (const wave of sonarSystem.waves) {
+    const distance = Math.hypot(sentry.x - wave.x, sentry.y - wave.y);
+    if (
+      distance <= wave.range &&
+      wave.radius >= Math.max(0, distance - sentry.radius - 8) &&
+      wave.radius <= distance + sentry.radius + 18
+    ) {
+      return wave;
+    }
+  }
+  return null;
+}
+
+function broadcastSentryAlert(source) {
+  for (let index = 0; index < SENTRIES.length; index += 1) {
+    const other = SENTRIES[index];
+    if (
+      other === source ||
+      ["alert", "search"].includes(other.state) ||
+      other.sharedAlertPending
+    ) {
+      continue;
+    }
+
+    const distance = Math.hypot(other.x - source.lastKnownPlayerX, other.y - source.lastKnownPlayerY);
+    if (distance > SECURITY_CONFIG.sharedAlertRange) continue;
+
+    other.sharedAlertPending = true;
+    other.coordinationTimer = 0.9 + distance / 900 + index * 0.28;
+    other.sharedTargetX = source.lastKnownPlayerX + (index % 2 === 0 ? -18 : 18);
+    other.sharedTargetY = source.lastKnownPlayerY + (index % 2 === 0 ? 14 : -14);
+  }
+}
+
+function startSentryAlert(sentry, shared, adaptiveFactor) {
+  setSentryState(sentry, "alert");
+  sentry.alertIsShared = shared;
+  sentry.alertTimer = shared
+    ? 1.35 + adaptiveFactor
+    : SECURITY_CONFIG.alertMemory + adaptiveFactor * 2;
+  sentry.playerDetected = !shared;
+  if (!shared) broadcastSentryAlert(sentry);
+}
+
+function updateSentries(deltaTime) {
+  const adaptiveFactor = getSentryAdaptiveFactor();
+  let anyDirectAlert = false;
+  let anyAlertState = false;
+  let anySearchState = false;
+
+  for (const sentry of SENTRIES) {
+    sentry.sonarSignalCooldown = Math.max(0, sentry.sonarSignalCooldown - deltaTime);
+    if (sentry.sharedAlertPending) {
+      sentry.coordinationTimer -= deltaTime;
+      if (sentry.coordinationTimer <= 0) {
+        sentry.sharedAlertPending = false;
+        if (sentry.state !== "alert" && sentry.state !== "search") {
+          if (sentry.state === "patrol" || sentry.state === "return") {
+            sentry.patrolAnchorProgress = sentry.progress;
+          }
+          sentry.lastKnownPlayerX = sentry.sharedTargetX;
+          sentry.lastKnownPlayerY = sentry.sharedTargetY;
+          sentry.awareness = Math.max(sentry.awareness, 0.68);
+          startSentryAlert(sentry, true, adaptiveFactor);
+        }
+      }
+    }
+
+    if (sentry.state === "patrol") {
+      advanceSentryPatrol(sentry, deltaTime);
+    } else if (sentry.state === "suspicious") {
+      const arrived = moveSentryToProgress(
+        sentry,
+        sentry.investigateProgress,
+        deltaTime,
+        0.78
+      );
+      if (arrived) {
+        const searchAngle = Math.atan2(
+          sentry.lastKnownPlayerY - sentry.y,
+          sentry.lastKnownPlayerX - sentry.x
+        );
+        turnSentryToward(
+          sentry,
+          searchAngle + Math.sin(ambientTime * 2.1 + sentry.initialProgress) * 0.34,
+          deltaTime,
+          2.4
+        );
+      }
+    } else if (sentry.state === "alert") {
+      advanceSentryPatrol(sentry, deltaTime, 0.32);
+    } else if (sentry.state === "search") {
+      const arrived = moveSentryToProgress(
+        sentry,
+        sentry.investigateProgress,
+        deltaTime,
+        0.7
+      );
+      const searchAngle = Math.atan2(
+        sentry.lastKnownPlayerY - sentry.y,
+        sentry.lastKnownPlayerX - sentry.x
+      );
+      turnSentryToward(
+        sentry,
+        searchAngle + Math.sin(ambientTime * 2.5 + sentry.initialProgress) * (arrived ? 0.72 : 0.2),
+        deltaTime,
+        2.8
+      );
+    } else if (sentry.state === "return") {
+      const returned = moveSentryToProgress(
+        sentry,
+        sentry.patrolAnchorProgress,
+        deltaTime,
+        0.84
+      );
+      if (returned) setSentryState(sentry, "patrol");
+    }
+
+    const dx = player.x - sentry.x;
+    const dy = player.y - sentry.y;
+    const distance = Math.hypot(dx, dy);
+    const hasLineOfSight = distance <= sentry.detectionRadius &&
+      hasSentryLineOfSight(sentry, player.x, player.y);
+    if (hasLineOfSight) {
+      sentry.lastKnownPlayerX = player.x;
+      sentry.lastKnownPlayerY = player.y;
+      sentry.investigateProgress = getSentryRouteProgress(sentry, player.x, player.y);
+      const proximity = 1 - distance / sentry.detectionRadius;
+      const visibilityFactor = 0.32 + Math.max(0, gameState.visibility) / 100 * 0.68;
+      const spotlightFactor = spotlight.inBeam ? 1.25 : 1;
+      const interferenceFactor = interferenceSystem.disruptedSentries.has(sentry.id)
+        ? 0.55
+        : 1;
+      sentry.awareness = Math.min(
+        1,
+        sentry.awareness +
+          deltaTime *
+            (0.1 + visibilityFactor * 0.28) *
+            (0.35 + proximity * 0.65) *
+            spotlightFactor *
+            interferenceFactor *
+            (1 + adaptiveFactor)
+      );
+    } else {
+      sentry.awareness = Math.max(0, sentry.awareness - deltaTime * 0.13);
+    }
+
+    const sonarSignal = sentry.sonarSignalCooldown === 0
+      ? getSentrySonarSignal(sentry)
+      : null;
+    if (sonarSignal) {
+      sentry.sonarSignalCooldown = 5;
+      beginSentrySuspicion(
+        sentry,
+        sonarSignal.x,
+        sonarSignal.y,
+        SECURITY_CONFIG.suspicionDuration + adaptiveFactor * 2
+      );
+    } else if (
+      !hasLineOfSight &&
+      player.isMoving &&
+      distance <= sentry.detectionRadius * 1.25 &&
+      sentry.state !== "alert" &&
+      sentry.state !== "search"
+    ) {
+      beginSentrySuspicion(sentry, player.x, player.y, 2.8 + adaptiveFactor);
+    }
+
+    if (
+      hasLineOfSight &&
+      sentry.awareness >= SECURITY_CONFIG.suspiciousThreshold &&
+      (sentry.state === "patrol" || sentry.state === "return")
+    ) {
+      beginSentrySuspicion(sentry, player.x, player.y);
+    }
+
+    if (hasLineOfSight && sentry.awareness >= SECURITY_CONFIG.alertThreshold) {
+      if (sentry.state !== "alert" || sentry.alertIsShared) {
+        startSentryAlert(sentry, false, adaptiveFactor);
+      }
+      sentry.playerDetected = true;
+    } else {
+      sentry.playerDetected = false;
+    }
+
+    if (sentry.state === "alert") {
+      if (hasLineOfSight) {
+        sentry.alertTimer = SECURITY_CONFIG.alertMemory + adaptiveFactor * 2;
+        turnSentryToward(sentry, Math.atan2(dy, dx), deltaTime, 5);
+      } else {
+        sentry.alertTimer -= deltaTime;
+        if (sentry.alertTimer <= 0) beginSentrySearch(sentry, adaptiveFactor);
+      }
+    } else if (sentry.state === "suspicious") {
+      if (hasLineOfSight) {
+        sentry.stateTimer = Math.max(sentry.stateTimer, 1.2);
+      } else {
+        sentry.stateTimer -= deltaTime;
+        if (sentry.stateTimer <= 0) beginSentryReturn(sentry);
+      }
+    } else if (sentry.state === "search") {
+      if (hasLineOfSight) {
+        sentry.searchTimer = Math.max(sentry.searchTimer, 2);
+      } else {
+        sentry.searchTimer -= deltaTime;
+        if (sentry.searchTimer <= 0) beginSentryReturn(sentry);
+      }
+    }
+
+    if (distance <= player.radius + sentry.radius) {
+      applyPlayerDamage(20);
+    }
+
+    anyDirectAlert = anyDirectAlert || sentry.playerDetected;
+    anyAlertState = anyAlertState || sentry.state === "alert" || sentry.state === "search";
+    anySearchState = anySearchState || sentry.state === "search";
+  }
+
+  sentryAlertActive = anyAlertState;
+  securitySystem.warningMessage = anyDirectAlert
+    ? "WARNING // PLAYER ACQUIRED"
+    : anySearchState
+      ? "SECURITY SEARCH // LAST KNOWN POSITION"
+      : anyAlertState
+        ? "SECURITY ALERT // RESPONSE COORDINATING"
+        : "";
 }
 
 function updateSpotlightVisibility(deltaTime) {
@@ -5089,7 +5571,7 @@ function drawAlertBanners() {
     drawStatusBanner(
       gameState.gameStatus === "gameOver"
         ? "HULL CRITICAL — GAME OVER (PRESS R TO RESET)"
-        : "WARNING: SENTRY DETECTION ZONE BREACHED!",
+        : securitySystem.warningMessage || "WARNING: SENTRY DETECTION ZONE BREACHED!",
       nextY,
       gameState.gameStatus === "gameOver"
         ? "rgba(65, 8, 18, 0.92)"
@@ -5187,15 +5669,16 @@ function drawPuzzleUI() {
 
 function drawSentry(sentry) {
   const { x, y, radius, detectionRadius, angle, playerDetected, id } = sentry;
+  const stateVisual = SENTRY_STATE_VISUALS[sentry.state] || SENTRY_STATE_VISUALS.patrol;
   const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 6);
 
   ctx.save();
   ctx.translate(x, y);
 
-  // Detection radius zone
+  // Detection zone reflects awareness while remaining subdued during patrol.
   ctx.fillStyle = playerDetected
     ? `rgba(255, 45, 65, ${0.14 + pulse * 0.1})`
-    : "rgba(255, 80, 70, 0.07)";
+    : stateVisual.zoneFill;
   ctx.beginPath();
   ctx.arc(0, 0, detectionRadius, 0, Math.PI * 2);
   ctx.fill();
@@ -5204,10 +5687,29 @@ function drawSentry(sentry) {
   ctx.lineDashOffset = -ambientTime * 22;
   ctx.strokeStyle = playerDetected
     ? `rgba(255, 70, 85, ${0.7 + pulse * 0.3})`
-    : "rgba(255, 110, 85, 0.42)";
+    : stateVisual.zoneStroke;
   ctx.lineWidth = playerDetected ? 1.8 : 1.2;
   ctx.stroke();
   ctx.setLineDash([]);
+
+  const indicatorTop = -detectionRadius - 30;
+  ctx.fillStyle = "rgba(3, 14, 28, 0.92)";
+  drawRoundedRectPath(-24, indicatorTop, 48, 19, 3);
+  ctx.fill();
+  ctx.strokeStyle = stateVisual.color;
+  ctx.lineWidth = 0.8;
+  ctx.stroke();
+  ctx.font = 'bold 6px Consolas, "Courier New", monospace';
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = stateVisual.color;
+  ctx.fillText(stateVisual.label, 0, indicatorTop + 6);
+  ctx.fillStyle = "rgba(99, 131, 151, 0.55)";
+  drawRoundedRectPath(-17, indicatorTop + 12, 34, 3, 1);
+  ctx.fill();
+  ctx.fillStyle = stateVisual.color;
+  drawRoundedRectPath(-17, indicatorTop + 12, 34 * Math.max(0, Math.min(1, sentry.awareness)), 3, 1);
+  ctx.fill();
 
   // Robotic chassis (distinct dark gunmetal & crimson/amber drone design)
   ctx.save();
@@ -5215,7 +5717,7 @@ function drawSentry(sentry) {
 
   // Four armored stabilizer prongs
   ctx.fillStyle = "#343e4a";
-  ctx.strokeStyle = "#8a96a3";
+  ctx.strokeStyle = stateVisual.color;
   ctx.lineWidth = 1.1;
   for (let i = 0; i < 4; i++) {
     ctx.rotate(Math.PI / 2);
@@ -5233,7 +5735,7 @@ function drawSentry(sentry) {
   ctx.arc(0, 0, radius, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.strokeStyle = playerDetected ? "#ff4d5a" : "#ff8c42";
+  ctx.strokeStyle = playerDetected ? "#ff4d5a" : stateVisual.color;
   ctx.lineWidth = 2;
   ctx.stroke();
 
@@ -5245,7 +5747,7 @@ function drawSentry(sentry) {
   ctx.stroke();
 
   // Forward crimson scanner lens
-  ctx.fillStyle = playerDetected ? "#ff2e43" : "#ff6b3d";
+  ctx.fillStyle = playerDetected ? "#ff2e43" : stateVisual.color;
   ctx.beginPath();
   ctx.arc(5, 0, 5, 0, Math.PI * 2);
   ctx.fill();
@@ -5259,8 +5761,9 @@ function drawSentry(sentry) {
 
   // Sentry label
   ctx.font = 'bold 8px Consolas, "Courier New", monospace';
-  ctx.fillStyle = playerDetected ? "#ff8a95" : "rgba(255,182,138,0.85)";
+  ctx.fillStyle = playerDetected ? "#ff8a95" : stateVisual.color;
   ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
   ctx.fillText(id, 0, radius + 12);
   if (interferenceSystem.disruptedSentries.has(id)) {
     const staticPulse = 0.45 + 0.45 * Math.sin(ambientTime * 29);
@@ -6051,7 +6554,11 @@ function drawHUD() {
   ctx.textAlign = "right";
   if (sentryAlertActive) {
     ctx.fillStyle = "#ff5c6c";
-    ctx.fillText("WARNING // SENTRY ALERT", CANVAS_WIDTH - 20, CANVAS_HEIGHT - 21);
+    ctx.fillText(
+      securitySystem.warningMessage || "WARNING // SENTRY ALERT",
+      CANVAS_WIDTH - 20,
+      CANVAS_HEIGHT - 21
+    );
   } else {
     ctx.fillStyle = spotlight.inBeam ? "#ffb833" : "rgba(0, 229, 255, 0.78)";
     ctx.fillText(
@@ -6130,6 +6637,16 @@ function drawMiniMapSymbol(x, y, type, color) {
     ctx.translate(x, y);
     ctx.rotate(Math.PI / 4);
     ctx.fillRect(-3, -3, 6, 6);
+  } else if (type === "sentry") {
+    ctx.beginPath();
+    ctx.moveTo(x, y - 3.5);
+    ctx.lineTo(x + 3.5, y + 2.5);
+    ctx.lineTo(x - 3.5, y + 2.5);
+    ctx.closePath();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(x, y, 0.9, 0, Math.PI * 2);
+    ctx.fill();
   }
   ctx.restore();
 }
@@ -6254,6 +6771,13 @@ function drawMiniMap() {
     if (isNavigationAreaExplored(generator.x, generator.y)) {
       const point = toMap(generator.x, generator.y);
       drawMiniMapSymbol(point.x, point.y, "generator", "#82ffd2");
+    }
+  }
+  for (const sentry of SENTRIES) {
+    if (isNavigationAreaExplored(sentry.x, sentry.y)) {
+      const point = toMap(sentry.x, sentry.y);
+      const stateVisual = SENTRY_STATE_VISUALS[sentry.state] || SENTRY_STATE_VISUALS.patrol;
+      drawMiniMapSymbol(point.x, point.y, "sentry", stateVisual.color);
     }
   }
   for (const checkpoint of CHECKPOINTS) {
