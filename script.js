@@ -718,18 +718,44 @@ const INDICATOR_PANELS = [
   { x: 568, y: 184, w: 32, h: 20, phase: 0.9 }
 ];
 
-// Floating underwater particles (bubbles + glowing cyan plankton/motes)
-const waterParticles = Array.from({ length: 42 }, (_, index) => ({
-  x: (index * 67) % CANVAS_WIDTH,
-  y: 50 + ((index * 43) % (CANVAS_HEIGHT - 100)),
-  radius: index % 4 === 0 ? 2.6 : 1.1 + (index % 3) * 0.55,
-  speedY: 10 + (index % 5) * 5,
-  driftAmp: 6 + (index % 4) * 3,
-  driftFreq: 0.8 + (index % 3) * 0.4,
-  phase: index * 0.7,
-  isCyanMote: index % 3 === 0,
-  alpha: 0.16 + (index % 4) * 0.08
-}));
+const ENVIRONMENT_MOODS = [
+  { top: "#041a31", middle: "#031225", deep: "#020a16", rays: "0, 229, 255" },
+  { top: "#062039", middle: "#041426", deep: "#020a17", rays: "73, 203, 255" },
+  { top: "#101d3a", middle: "#081427", deep: "#030a18", rays: "90, 167, 255" },
+  { top: "#10243b", middle: "#071728", deep: "#020b17", rays: "72, 214, 218" },
+  { top: "#101b35", middle: "#091326", deep: "#020914", rays: "103, 207, 255" }
+];
+
+function getEnvironmentMood() {
+  return ENVIRONMENT_MOODS[gameState.currentLevel - 1] || ENVIRONMENT_MOODS[0];
+}
+
+function getFacilityLightLevel() {
+  let lightLevel = 1 / emergencyPowerSystem.lightingMultiplier;
+  if (emergencyPowerSystem.failureActive && !emergencyPowerSystem.backupActive) {
+    lightLevel *= 0.35;
+  }
+  return Math.max(0.18, Math.min(1.1, lightLevel));
+}
+
+// A fixed-size pool keeps ambient animation allocation-free after initialization.
+const waterParticles = Array.from({ length: 42 }, (_, index) => {
+  const kind = index % 11 === 0 ? "debris" : index % 4 === 0 ? "bubble" : "mote";
+  return {
+    x: (index * 67) % CANVAS_WIDTH,
+    y: 50 + ((index * 43) % (CANVAS_HEIGHT - 100)),
+    radius: kind === "bubble" ? 2 + (index % 3) * 0.7 : 1.1 + (index % 3) * 0.55,
+    speedY: kind === "bubble" ? 12 + (index % 4) * 5 : kind === "debris" ? 5 + (index % 3) * 2 : 10 + (index % 5) * 5,
+    driftAmp: 6 + (index % 4) * 3,
+    driftFreq: 0.8 + (index % 3) * 0.4,
+    driftSpeedX: ((index % 5) - 2) * 1.8,
+    depth: 0.4 + (index % 4) * 0.16,
+    phase: index * 0.7,
+    isCyanMote: index % 3 === 0,
+    kind,
+    alpha: 0.16 + (index % 4) * 0.08
+  };
+});
 
 let ambientTime = 0;
 
@@ -2434,6 +2460,7 @@ function drawEmergencyGenerators() {
     const restorationPulse = emergencyPowerSystem.powerRestoredTimer > 0
       ? emergencyPowerSystem.powerRestoredTimer / 4
       : 0;
+    const glowAlpha = (0.12 + pulse * 0.16) * getFacilityLightLevel();
 
     ctx.save();
     const glow = ctx.createRadialGradient(
@@ -2444,7 +2471,10 @@ function drawEmergencyGenerators() {
       generator.y,
       28 + pulse * 8
     );
-    glow.addColorStop(0, `${powered ? "rgba(90, 255, 207," : "rgba(255, 188, 80,"} ${0.12 + pulse * 0.16})`);
+    glow.addColorStop(
+      0,
+      `${powered ? "rgba(90, 255, 207," : "rgba(255, 188, 80,"} ${glowAlpha})`
+    );
     glow.addColorStop(1, "rgba(0, 0, 0, 0)");
     ctx.fillStyle = glow;
     ctx.beginPath();
@@ -3417,10 +3447,15 @@ function update(deltaTime) {
   const particleSpeedFactor = 1 + surgeIntensity * 1.4;
 
   for (const particle of waterParticles) {
-    particle.y -= particle.speedY * particleSpeedFactor * deltaTime;
+    particle.y -= particle.speedY * particleSpeedFactor * particle.depth * deltaTime;
+    particle.x +=
+      (particle.driftSpeedX + currentSystem.vectorX * currentSystem.intensity * 5) *
+      deltaTime;
     if (particle.y < PLAY_BOUNDS.top - 8) {
       particle.y = PLAY_BOUNDS.bottom + 8;
     }
+    if (particle.x < -12) particle.x = CANVAS_WIDTH + 12;
+    if (particle.x > CANVAS_WIDTH + 12) particle.x = -12;
   }
 
   // Update backspin torque & periodic turbine surges
@@ -3801,36 +3836,73 @@ function updateSpotlightVisibility(deltaTime) {
 // 6. REUSABLE ENVIRONMENT DRAWING FUNCTIONS
 
 function drawUnderwaterBackdrop() {
-  // Deep abyssal blue water gradient
+  const mood = getEnvironmentMood();
+  const lightLevel = getFacilityLightLevel();
   const bgGradient = ctx.createLinearGradient(0, 0, 0, CANVAS_HEIGHT);
-  bgGradient.addColorStop(0, "#041a31");
-  bgGradient.addColorStop(0.5, "#031225");
-  bgGradient.addColorStop(1, "#020a16");
+  bgGradient.addColorStop(0, mood.top);
+  bgGradient.addColorStop(0.5, mood.middle);
+  bgGradient.addColorStop(1, mood.deep);
   ctx.fillStyle = bgGradient;
   ctx.fillRect(0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
 
-  // Distant submerged hydro-dam arches & ribs for depth
+  // Distant support ribs drift slightly apart from the fixed facility layer.
+  const parallaxDrift = Math.sin(ambientTime * 0.1) * 2.5;
+  ctx.save();
+  ctx.strokeStyle = "rgba(12, 31, 49, 0.75)";
+  ctx.lineWidth = 8;
+  for (let index = 0; index < 4; index += 1) {
+    const x = 112 + index * 226 + parallaxDrift * (0.45 + index * 0.08);
+    ctx.beginPath();
+    ctx.moveTo(x - 58, 42);
+    ctx.quadraticCurveTo(x, 93, x + 58, 42);
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Distant submerged hydro-dam ribs remain decorative and outside collision data.
   ctx.fillStyle = "rgba(8, 28, 48, 0.55)";
   for (let x = 70; x < CANVAS_WIDTH; x += 155) {
     ctx.fillRect(x, 42, 24, CANVAS_HEIGHT - 84);
   }
 
+  // A low-contrast, mission-tinted haze gives the boss chamber a distinct depth mood.
+  if (bossChallenge.active && gameState.currentLevel === TOTAL_LEVELS) {
+    const bossPulse = 0.5 + 0.5 * Math.sin(bossChallenge.pulseTime * 2.4);
+    const bossHaze = ctx.createRadialGradient(
+      TURBINE_CORE_BOSS.x,
+      TURBINE_CORE_BOSS.y,
+      24,
+      TURBINE_CORE_BOSS.x,
+      TURBINE_CORE_BOSS.y,
+      300
+    );
+    bossHaze.addColorStop(0, `rgba(255, 105, 74, ${0.035 + bossPulse * 0.025})`);
+    bossHaze.addColorStop(1, "rgba(20, 45, 70, 0)");
+    ctx.fillStyle = bossHaze;
+    ctx.fillRect(0, 42, CANVAS_WIDTH, CANVAS_HEIGHT - 84);
+  }
+
   // Subtle recessed central mega-turbine silhouette behind the catwalk
   drawBackgroundMegaTurbine(450, 275, 118);
 
-  // Diagonal volumetric cyan light shafts from upper intake sluices
+  // Diagonal volumetric light shafts dim on failure and warm when backup is active.
   const lightSources = [190, 450, 710];
+  const rayColor = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive
+      ? "255, 179, 105"
+      : "255, 104, 120"
+    : mood.rays;
   for (let i = 0; i < lightSources.length; i++) {
-    const sx = lightSources[i];
-    const pulse = 0.055 + Math.sin(ambientTime * 1.1 + i * 1.4) * 0.018;
+    const sx = lightSources[i] + Math.sin(ambientTime * 0.16 + i * 1.7) * 12;
+    const pulse = (0.055 + Math.sin(ambientTime * 1.1 + i * 1.4) * 0.018) * lightLevel;
     const beam = ctx.createLinearGradient(sx, 40, sx + 90, 430);
-    beam.addColorStop(0, `rgba(0, 229, 255, ${pulse + 0.06})`);
-    beam.addColorStop(1, "rgba(0, 229, 255, 0)");
+    beam.addColorStop(0, `rgba(${rayColor}, ${pulse + 0.025})`);
+    beam.addColorStop(1, `rgba(${rayColor}, 0)`);
 
     ctx.fillStyle = beam;
     ctx.beginPath();
-    ctx.moveTo(sx - 38, 42);
-    ctx.lineTo(sx + 38, 42);
+    ctx.moveTo(sx - 30, 42);
+    ctx.lineTo(sx + 30, 42);
     ctx.lineTo(sx + 135, 480);
     ctx.lineTo(sx - 5, 480);
     ctx.closePath();
@@ -4021,6 +4093,10 @@ function drawMetalPlatform(platform) {
 
 function drawHydroTurbine(turbine) {
   const { x, y, radius, spinAngle, label } = turbine;
+  const lightLevel = getFacilityLightLevel();
+  const lightColor = emergencyPowerSystem.failureActive && emergencyPowerSystem.backupActive
+    ? "255, 179, 105"
+    : getEnvironmentMood().rays;
   const surgeIntensity = Math.max(
     0,
     (torqueSystem.currentTorque - torqueSystem.baseTorque) /
@@ -4041,10 +4117,10 @@ function drawHydroTurbine(turbine) {
   waterGlow.addColorStop(
     0,
     surgeIntensity > 0.35
-      ? `rgba(255, 165, 65, ${0.28 + surgeIntensity * 0.18})`
-      : "rgba(0, 229, 255, 0.28)"
+      ? `rgba(255, 165, 65, ${(0.28 + surgeIntensity * 0.18) * lightLevel})`
+      : `rgba(${lightColor}, ${0.28 * lightLevel})`
   );
-  waterGlow.addColorStop(0.7, "rgba(0, 175, 220, 0.12)");
+  waterGlow.addColorStop(0.7, `rgba(0, 175, 220, ${0.12 * lightLevel})`);
   waterGlow.addColorStop(1, "rgba(0, 229, 255, 0)");
   ctx.fillStyle = waterGlow;
   ctx.beginPath();
@@ -4117,8 +4193,8 @@ function drawHydroTurbine(turbine) {
 
   // Central glowing cyan hydro-core
   const coreGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, 18);
-  coreGrad.addColorStop(0, "#c8fbff");
-  coreGrad.addColorStop(0.45, "#00e5ff");
+  coreGrad.addColorStop(0, `rgba(200, 251, 255, ${0.45 + lightLevel * 0.5})`);
+  coreGrad.addColorStop(0.45, `rgba(0, 229, 255, ${0.35 + lightLevel * 0.55})`);
   coreGrad.addColorStop(1, "#0b3854");
   ctx.fillStyle = coreGrad;
   ctx.beginPath();
@@ -4227,8 +4303,12 @@ function drawPressureChamber(chamber) {
 function drawElectricalCoil(coil) {
   const { x, y, w, h, phase } = coil;
   const pulse = 0.5 + 0.5 * Math.sin(ambientTime * 4.2 + phase);
+  const lightLevel = getFacilityLightLevel();
+  const coilColor = emergencyPowerSystem.failureActive
+    ? emergencyPowerSystem.backupActive ? "255, 179, 105" : "255, 104, 120"
+    : getEnvironmentMood().rays;
 
-  // Ambient electric cyan aura
+  // Coil illumination follows the facility supply while retaining a visible outline.
   const aura = ctx.createRadialGradient(
     x + w / 2,
     y + h / 2,
@@ -4237,7 +4317,7 @@ function drawElectricalCoil(coil) {
     y + h / 2,
     w * 1.6
   );
-  aura.addColorStop(0, `rgba(0, 229, 255, ${0.22 + pulse * 0.16})`);
+  aura.addColorStop(0, `rgba(${coilColor}, ${(0.18 + pulse * 0.14) * lightLevel})`);
   aura.addColorStop(1, "rgba(0, 229, 255, 0)");
   ctx.fillStyle = aura;
   ctx.fillRect(x - 24, y - 18, w + 48, h + 36);
@@ -4251,15 +4331,15 @@ function drawElectricalCoil(coil) {
   ctx.fillRect(x, y + h - 10, w, 10);
   ctx.strokeRect(x, y + h - 10, w, 10);
 
-  // Glowing cyan energy core rod
-  ctx.fillStyle = `rgba(0, 229, 255, ${0.45 + pulse * 0.45})`;
+  // Glowing energy core rod dims and shifts hue with the facility supply.
+  ctx.fillStyle = `rgba(${coilColor}, ${(0.38 + pulse * 0.42) * lightLevel})`;
   ctx.fillRect(x + w / 2 - 4, y + 10, 8, h - 20);
 
   // Metallic induction rings
   for (let ry = y + 16; ry <= y + h - 16; ry += 10) {
     ctx.fillStyle = "#5c7388";
     ctx.fillRect(x + 2, ry - 2, w - 4, 4);
-    ctx.fillStyle = `rgba(140, 248, 255, ${0.35 + pulse * 0.4})`;
+    ctx.fillStyle = `rgba(190, 244, 255, ${(0.3 + pulse * 0.35) * lightLevel})`;
     ctx.fillRect(x + 6, ry - 1, w - 12, 2);
   }
 }
@@ -4384,19 +4464,46 @@ function drawIndicatorPanel(panel) {
 }
 
 function drawWaterParticles() {
+  ctx.save();
   for (const particle of waterParticles) {
     const swayX = Math.sin(ambientTime * particle.driftFreq + particle.phase) * particle.driftAmp;
     const px = particle.x + swayX;
 
-    ctx.beginPath();
-    ctx.arc(px, particle.y, particle.radius, 0, Math.PI * 2);
-    if (particle.isCyanMote) {
-      ctx.fillStyle = `rgba(0, 229, 255, ${particle.alpha + 0.14})`;
+    if (particle.kind === "bubble") {
+      ctx.globalAlpha = particle.alpha * particle.depth;
+      ctx.strokeStyle = "rgba(183, 244, 255, 0.9)";
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.ellipse(px, particle.y, particle.radius * 0.78, particle.radius, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(px - particle.radius * 0.28, particle.y - particle.radius * 0.35, 0.7, 0, Math.PI * 2);
+      ctx.fillStyle = "#e4fcff";
+      ctx.fill();
+    } else if (particle.kind === "debris") {
+      const visibility = 0.5 + 0.5 * Math.sin(ambientTime * 0.45 + particle.phase);
+      ctx.save();
+      ctx.globalAlpha = particle.alpha * particle.depth * (0.45 + visibility * 0.35);
+      ctx.translate(px, particle.y);
+      ctx.rotate(ambientTime * 0.16 + particle.phase);
+      ctx.fillStyle = "rgba(145, 177, 188, 0.8)";
+      ctx.beginPath();
+      ctx.moveTo(-particle.radius, -particle.radius * 0.35);
+      ctx.lineTo(particle.radius * 0.65, -particle.radius);
+      ctx.lineTo(particle.radius, particle.radius * 0.55);
+      ctx.lineTo(-particle.radius * 0.55, particle.radius);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
     } else {
-      ctx.fillStyle = `rgba(170, 240, 255, ${particle.alpha})`;
+      ctx.globalAlpha = particle.alpha * particle.depth;
+      ctx.beginPath();
+      ctx.arc(px, particle.y, particle.radius, 0, Math.PI * 2);
+      ctx.fillStyle = particle.isCyanMote ? "#00e5ff" : "#aaf0ff";
+      ctx.fill();
     }
-    ctx.fill();
   }
+  ctx.restore();
 }
 
 function traceSpotlightCone(halfAngle) {
@@ -4713,6 +4820,28 @@ function drawPressureZones() {
       ? `rgba(255, 92, 108, ${0.08 + pulse * 0.04})`
       : "rgba(255, 92, 108, 0.035)";
     ctx.fillRect(zone.x, zone.y, zone.w, zone.h);
+    if (active) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(zone.x, zone.y, zone.w, zone.h);
+      ctx.clip();
+      ctx.globalAlpha = 0.12 + pulse * 0.1;
+      ctx.strokeStyle = "#ffd1c9";
+      ctx.lineWidth = 1;
+      for (let band = 0; band < 3; band += 1) {
+        ctx.beginPath();
+        for (let step = 0; step <= 6; step += 1) {
+          const progress = step / 6;
+          const x = zone.x + progress * zone.w;
+          const y = zone.y + zone.h * (0.2 + band * 0.25) +
+            Math.sin(pressureSystem.pulseTime * 2.4 + progress * 7 + band) * (1.5 + pulse);
+          if (step === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
     ctx.strokeStyle = active ? `rgba(255, 110, 115, ${0.55 + pulse * 0.35})` : "rgba(255, 145, 130, 0.3)";
     ctx.lineWidth = active ? 2 : 1;
     ctx.setLineDash(active ? [] : [5, 6]);
@@ -5257,6 +5386,28 @@ function drawCurrentZones() {
     ctx.fillStyle = `rgba(35, 155, 218, ${0.025 + strength * 0.045})`;
     ctx.fill();
     ctx.clip();
+
+    if (zone.pattern !== "rotating" && strength > 0.08) {
+      ctx.strokeStyle = `rgba(185, 237, 255, ${0.045 + strength * 0.08})`;
+      ctx.lineWidth = 0.8;
+      for (let band = 0; band < 3; band += 1) {
+        ctx.beginPath();
+        for (let step = 0; step <= 6; step += 1) {
+          const progress = step / 6;
+          const wave = Math.sin(currentSystem.flowTime * 2.2 + progress * 8 + band) *
+            (1.2 + strength * 2.2);
+          const x = zone.pattern === "horizontal"
+            ? zone.x + progress * zone.w
+            : zone.x + zone.w * (0.18 + band * 0.3) + wave;
+          const y = zone.pattern === "horizontal"
+            ? zone.y + zone.h * (0.2 + band * 0.3) + wave
+            : zone.y + progress * zone.h;
+          if (step === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.stroke();
+      }
+    }
 
     ctx.strokeStyle = `rgba(89, 205, 255, ${0.28 + strength * 0.35})`;
     ctx.fillStyle = "rgba(151, 231, 255, 0.8)";
