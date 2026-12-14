@@ -4200,7 +4200,11 @@ function updateSentries(deltaTime) {
     const sonarSignal = sentry.sonarSignalCooldown === 0
       ? getSentrySonarSignal(sentry)
       : null;
-    if (sonarSignal) {
+    if (
+      sonarSignal &&
+      sentry.state !== "alert" &&
+      sentry.state !== "search"
+    ) {
       sentry.sonarSignalCooldown = 5;
       beginSentrySuspicion(
         sentry,
